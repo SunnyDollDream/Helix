@@ -1,0 +1,32 @@
+# Local secrets & environment
+.env
+.env.local
+.env.*.local
+
+# Local workspaces & caches
+workspaces/
+maven-cache/
+*.patch
+
+# Java / Maven
+target/
+*.class
+*.jar
+*.war
+*.ear
+*.log
+hs_err_pid*
+
+# Node / Frontend
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db

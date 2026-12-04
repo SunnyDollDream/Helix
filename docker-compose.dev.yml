@@ -1,0 +1,36 @@
+name: helix-dev
+
+# 本地源码开发依赖编排（仅启动 MySQL 8.0 + Qdrant，前后端在本机 IDE/Vite 直接启动）
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: helix-dev-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-helix}
+      MYSQL_USER: ${MYSQL_USER:-helix}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-helix_pass}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-helix_root_pass}
+      TZ: Asia/Shanghai
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - mysql_dev_data:/var/lib/mysql
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: helix-dev-qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_HTTP_PORT:-6333}:6333"
+      - "${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_dev_data:/qdrant/storage
+
+volumes:
+  mysql_dev_data:
+  qdrant_dev_data:
