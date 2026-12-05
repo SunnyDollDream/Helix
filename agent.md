@@ -44,7 +44,7 @@
    - 任务操作（取消、审批、推送建 PR、导出补丁）必须校验“任务发起人或 `ADMIN`”。
 2. **成员每日 Token 额度治理**：
    - 任务执行期间不因每日额度中途暴力终止（由单任务最大 LLM 调用次数熔断保护）；
-   - 仅在任务进入终态时结算 `total_tokens`；发起新任务前统计 `max(今日 00:00, quota_reset_at)` 以来的已结算 Token，超额即拒绝并返回错误码 `42901`。
+   - 仅在任务进入终态时结算 `total_tokens`；发起新任务前统计 `max(今日 00:00, quota_reset_at)` 以来的已结算 Token，超额即拒绝并返回错误码 `C0429`（`ResultEnum.QUOTA_EXCEEDED`）。
 3. **沙箱与路径安全**：
    - 严禁在宿主机 JVM 直接执行仓库构建或测试命令，所有 Maven 编译/测试必须在 `networkMode = none`、限 CPU/内存/超时的 Docker 沙箱容器内运行；
    - 容器化部署统一采用 Docker Named Volume（`agent_workspaces`、`maven_cache`）挂载兄弟沙箱容器，本地源码调试模式支持切换为宿主机目录绑定；
@@ -59,7 +59,29 @@
 
 ## 4. 代码风格与目录约定
 
-- **后端包根路径**：`io.helix`，按领域分包（`common`, `config`, `auth`, `user`, `settings`, `activity`, `repo`, `issue`, `index`, `task`, `agent`, `tool`, `sandbox`, `delivery`, `eval`）。
+- **后端包根路径**：`com.sunnydoll.helix`，采用经典分层 MVC + AI 扩展子包结构：
+  - `config/`：Spring Security、Spring AI、Qdrant、Docker 及属性配置类
+  - `controller/`：REST 与 SSE 控制器
+  - `service/` 与 `service/impl/`：业务服务接口与实现类
+  - `mapper/`：MyBatis-Plus Mapper 接口
+  - `handler/`：全局异常处理器（`GlobalExceptionHandler`）、引导器及 `handler/token/` 鉴权过滤器
+  - `exception/`：自定义基础业务异常 `HelixBaseException`
+  - `pojo/domain/po/`：数据库实体类（PO）
+  - `pojo/domain/do_/`（或 `pojo/domain/contract/`）：领域对象与 Agent 强类型契约
+  - `pojo/model/request/<module>/`：请求参数对象
+  - `pojo/model/result/<module>/`：响应对象与统一返回封装 `CommonResult<T>`
+  - `pojo/model/resultEnum/`：`ResultEnum`、`RoleEnum` 等核心枚举
+  - `util/`：`JwtUtils`、`AesCryptoUtils`、`JsonUtils` 等通用静态工具类（对外方法统一使用 `static`，需读取配置时通过 Spring 构造器注入同步至静态字段）
+  - `agent/`、`tool/`、`sandbox/`：Helix 多 Agent 执行器、受限工具工厂与 Docker 沙箱模块
+- **多环境配置**：`application.yml`（公共）+ `application-dev.yml`（本地开发）+ `application-prod.yml`（Docker 生产部署）。
 - **数据库迁移**：所有表结构变更通过 `backend/src/main/resources/db/migration/V{n}__{desc}.sql` 管理，严禁绕过 Flyway 手工改表。
 - **Prompt 外部化**：Agent System Prompt 统一存放于根目录 `prompts/`，禁止大段硬编码在 Java 源码中。
-- **统一响应**：REST 接口统一返回 `ApiResponse<T>`，业务错误码集中定义于 `ErrorCode`。
+- **Lombok 编码规范（强制）**：
+  - 所有实体类（PO）、配置属性类、非 record 模型与枚举统一使用 Lombok 注解（`@Data`、`@Getter`、`@NoArgsConstructor`、`@AllArgsConstructor`、`@Builder` 等），**严禁显式手写 getter/setter**；
+  - Controller、Service、Handler 等 Spring Bean 统一使用 `@RequiredArgsConstructor` 完成构造器依赖注入，日志统一使用 `@Slf4j`，禁止手写样板构造器与 `LoggerFactory.getLogger(...)`。
+- **Javadoc 注释规范（强制）**：
+  - `service/` 接口与 `service/impl/` 实现类、`util/` 工具类，以及后续 `agent/`、`tool/`、`sandbox/` 中包含实际业务逻辑的方法，必须编写清晰简洁的中文 Javadoc（包含职责说明、`@param`、`@return` 及关键业务异常/边界说明）；
+  - 简单 PO、DTO、枚举与纯透传的 Controller 方法避免冗余样板注释。
+- **统一响应与分层职责（强制）**：
+  - REST 接口统一返回 `CommonResult<T>`，业务状态码集中定义于 `ResultEnum`；
+  - `CommonResult<T>` 的结果封装必须在 **Service 层**完成，**Controller 层保持极简，仅负责参数接收、权限注解与直接 `return xxxService.xxx(...)`**（不含业务封装逻辑）。

@@ -1,0 +1,23 @@
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://mysql:3306/helix?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai}
+    username: ${SPRING_DATASOURCE_USERNAME:helix}
+    password: ${SPRING_DATASOURCE_PASSWORD:helix_pass}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  ai:
+    vectorstore:
+      qdrant:
+        host: ${SPRING_AI_VECTORSTORE_QDRANT_HOST:qdrant}
+        port: ${SPRING_AI_VECTORSTORE_QDRANT_PORT:6334}
+        collection-name: code_chunks
+        initialize-schema: true
+
+helix:
+  workspace:
+    workspaces-dir: ${HELIX_WORKSPACES_DIR:/workspaces}
+    maven-cache-dir: ${HELIX_MAVEN_CACHE_DIR:/maven-cache}
+    prompts-dir: ${HELIX_PROMPTS_DIR:/app/prompts}
+    demo-repo-dir: ${HELIX_DEMO_REPO_DIR:/app/examples/demo-spring-boot-app}
+    benchmarks-dir: ${HELIX_BENCHMARKS_DIR:/app/benchmarks}
+  sandbox:
+    mount-mode: ${SANDBOX_MOUNT_MODE:VOLUME}
