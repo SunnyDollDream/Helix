@@ -31,9 +31,11 @@ public class QuotaServiceImpl implements QuotaService {
     public long getTodayUsedTokens(SysUser user) {
         LocalDateTime todayStart = LocalDate.now().atStartOfDay();
         LocalDateTime windowStart = todayStart;
+        // 统计起点取 max(今日 00:00, quota_reset_at)：管理员当日手工清零后仅累计清零之后结算的任务
         if (user.getQuotaResetAt() != null && user.getQuotaResetAt().isAfter(todayStart)) {
             windowStart = user.getQuotaResetAt();
         }
+        // 仅汇总已进入终态的任务 Token（运行中任务不中途打断，在完结后统一结算）
         return sysUserMapper.sumSettledTokensSince(user.getId(), windowStart);
     }
 

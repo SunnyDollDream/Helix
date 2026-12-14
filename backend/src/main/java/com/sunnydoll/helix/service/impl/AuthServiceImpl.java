@@ -40,9 +40,11 @@ public class AuthServiceImpl implements AuthService {
     public CommonResult<LoginResult> login(LoginRequest request) {
         SysUser user = sysUserMapper.selectOne(new LambdaQueryWrapper<SysUser>()
                 .eq(SysUser::getUsername, request.username().trim()));
+        // 统一返回模糊错误文案，避免暴露用户名是否存在
         if (user == null || !passwordEncoder.matches(request.password(), user.getPasswordHash())) {
             throw new HelixBaseException(ResultEnum.TOKEN_WRONG, "用户名或密码错误");
         }
+        // 已禁用账号禁止签发新令牌
         if (!Boolean.TRUE.equals(user.getEnabled())) {
             throw new HelixBaseException(ResultEnum.PERMISSION_DENIED, "该账号已被管理员禁用");
         }
@@ -87,8 +89,15 @@ public class AuthServiceImpl implements AuthService {
         return CommonResult.success();
     }
 
+    /**
+     * 将用户实体转换为当前用户视图，并附带今日实时已用 Token 额度与超额标志。
+     *
+     * @param user 用户持久化实体
+     * @return 当前登录用户视图
+     */
     private CurrentUserResult toCurrentUserResult(SysUser user) {
         long used = quotaService.getTodayUsedTokens(user);
+        // 未配置上限时统一以 -1 表示不限额
         long limit = user.getDailyTokenLimit() != null ? user.getDailyTokenLimit() : -1L;
         boolean exceeded = quotaService.isQuotaExceeded(user);
         return new CurrentUserResult(

@@ -51,11 +51,14 @@ public class AesCryptoUtils {
             return plaintext;
         }
         try {
+            // 每次加密生成独立 12 字节随机 IV（GCM 推荐长度），避免相同明文产生相同密文
             byte[] iv = new byte[IV_LENGTH_BYTES];
             SECURE_RANDOM.nextBytes(iv);
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);
             cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, new GCMParameterSpec(TAG_LENGTH_BITS, iv));
+            // GCM 输出字节数组末尾已自动包含 128 位认证标签（Auth Tag）
             byte[] cipherBytes = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+            // 载荷二进制布局：[12 字节 IV][密文 + 16 字节 GCM Tag]
             byte[] combined = new byte[iv.length + cipherBytes.length];
             System.arraycopy(iv, 0, combined, 0, iv.length);
             System.arraycopy(cipherBytes, 0, combined, iv.length, cipherBytes.length);
@@ -77,6 +80,7 @@ public class AesCryptoUtils {
         }
         try {
             byte[] combined = Base64.getDecoder().decode(encryptedBase64);
+            // 按加密时的布局拆出前 12 字节 IV 与后续密文+认证标签
             byte[] iv = Arrays.copyOfRange(combined, 0, IV_LENGTH_BYTES);
             byte[] cipherBytes = Arrays.copyOfRange(combined, IV_LENGTH_BYTES, combined.length);
             Cipher cipher = Cipher.getInstance(TRANSFORMATION);

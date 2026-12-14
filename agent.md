@@ -63,7 +63,9 @@
   - `config/`：Spring Security、Spring AI、Qdrant、Docker 及属性配置类
   - `controller/`：REST 与 SSE 控制器
   - `service/` 与 `service/impl/`：业务服务接口与实现类
-  - `mapper/`：MyBatis-Plus Mapper 接口
+  - `mapper/`：MyBatis-Plus 数据库 Mapper 接口
+  - `storage/`：本地磁盘/Git 物理存储访问层（如 `GitRepoStorage`，对标 Mapper，配合 `@RepoLock` 处理最小临界区并发读写锁）
+  - `annotation/` 与 `aspect/`：自定义声明式注解（如 `@RepoLock`）与 Spring AOP 切面（`RepoLockAspect`）
   - `handler/`：全局异常处理器（`GlobalExceptionHandler`）、引导器及 `handler/token/` 鉴权过滤器
   - `exception/`：自定义基础业务异常 `HelixBaseException`
   - `pojo/domain/po/`：数据库实体类（PO）
@@ -79,9 +81,11 @@
 - **Lombok 编码规范（强制）**：
   - 所有实体类（PO）、配置属性类、非 record 模型与枚举统一使用 Lombok 注解（`@Data`、`@Getter`、`@NoArgsConstructor`、`@AllArgsConstructor`、`@Builder` 等），**严禁显式手写 getter/setter**；
   - Controller、Service、Handler 等 Spring Bean 统一使用 `@RequiredArgsConstructor` 完成构造器依赖注入，日志统一使用 `@Slf4j`，禁止手写样板构造器与 `LoggerFactory.getLogger(...)`。
-- **Javadoc 注释规范（强制）**：
-  - `service/` 接口与 `service/impl/` 实现类、`util/` 工具类，以及后续 `agent/`、`tool/`、`sandbox/` 中包含实际业务逻辑的方法，必须编写清晰简洁的中文 Javadoc（包含职责说明、`@param`、`@return` 及关键业务异常/边界说明）；
-  - 简单 PO、DTO、枚举与纯透传的 Controller 方法避免冗余样板注释。
+- **Javadoc 与代码注释规范（强制）**：
+  - `service/` 接口与 `service/impl/` 实现类、`storage/` 存储访问层、`aspect/` 切面、`handler/` 处理器、`util/` 工具类，以及后续 `agent/`、`tool/`、`sandbox/` 中**所有包含逻辑的方法（含 `private` 私有辅助方法）**，均须编写清晰简洁的中文 Javadoc（说明职责、`@param`、`@return` 及关键业务异常/边界条件）；
+  - `pojo/` 下所有类（含 `po/` 实体、`request/` 请求对象、`result/` 响应对象、`TokenModel` 与 `resultEnum/` 枚举）的**每个属性/字段都必须注明清晰中文含义**；
+  - 代码中的复杂逻辑（如并发锁状态流转、安全校验、SpEL/正则解析、AES-GCM 拼接、JGit/AST 演进算法、Issue 聚合防撞车等）必须编写清晰的行内注释解释关键意图与边界；
+  - 纯透传的 Controller 路由方法避免冗余样板注释。
 - **统一响应与分层职责（强制）**：
   - REST 接口统一返回 `CommonResult<T>`，业务状态码集中定义于 `ResultEnum`；
   - `CommonResult<T>` 的结果封装必须在 **Service 层**完成，**Controller 层保持极简，仅负责参数接收、权限注解与直接 `return xxxService.xxx(...)`**（不含业务封装逻辑）。

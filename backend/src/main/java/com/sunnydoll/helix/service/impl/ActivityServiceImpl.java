@@ -84,6 +84,7 @@ public class ActivityServiceImpl implements ActivityService {
             return CommonResult.success(List.of());
         }
 
+        // 提取去重后的操作人 ID 集合后一次性 IN 查询，避免逐条回查用户表引发 N+1 问题
         Set<Long> userIds = logs.stream().map(ActivityLog::getUserId).collect(Collectors.toSet());
         Map<Long, SysUser> userMap = sysUserMapper.selectByIds(userIds).stream()
                 .collect(Collectors.toMap(SysUser::getId, Function.identity()));

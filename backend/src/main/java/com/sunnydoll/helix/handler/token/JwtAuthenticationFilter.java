@@ -40,6 +40,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                 && SecurityContextHolder.getContext().getAuthentication() == null) {
             String token = header.substring(BEARER_PREFIX.length()).trim();
             try {
+                // 解析 JWT 后实时回查数据库校验启用状态，确保管理员禁用账号后旧令牌立即失效
                 Long userId = JwtUtils.extractUserId(token);
                 SysUser user = sysUserMapper.selectById(userId);
                 if (user != null && Boolean.TRUE.equals(user.getEnabled())) {
@@ -49,7 +50,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                     SecurityContextHolder.getContext().setAuthentication(auth);
                 }
             } catch (Exception ignored) {
-                // Invalid or expired token -> EntryPoint handles 401 response
+                // 令牌无效或已过期时不写入 SecurityContext，交由 SecurityConfig 的 AuthenticationEntryPoint 统一返回 401
             }
         }
         filterChain.doFilter(request, response);

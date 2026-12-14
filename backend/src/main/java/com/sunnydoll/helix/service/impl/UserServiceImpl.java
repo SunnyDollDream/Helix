@@ -67,6 +67,7 @@ public class UserServiceImpl implements UserService {
         if (request.dailyTokenLimit() != null) {
             limit = request.dailyTokenLimit();
         } else {
+            // 未显式指定额度时，管理员默认不限（-1），普通成员继承系统配置的默认每日上限
             limit = role == RoleEnum.ADMIN ? -1L : properties.getQuota().getDefaultDailyTokenLimit();
         }
 
@@ -178,6 +179,12 @@ public class UserServiceImpl implements UserService {
         return CommonResult.success(toSummary(user));
     }
 
+    /**
+     * 按主键加载用户实体，不存在时统一抛出 NOT_FOUND 业务异常。
+     *
+     * @param userId 目标用户 ID
+     * @return 用户持久化实体
+     */
     private SysUser requireUser(Long userId) {
         SysUser user = sysUserMapper.selectById(userId);
         if (user == null) {
@@ -186,6 +193,12 @@ public class UserServiceImpl implements UserService {
         return user;
     }
 
+    /**
+     * 解析角色字符串为 {@link RoleEnum}，留空时默认回退为 {@code MEMBER}。
+     *
+     * @param raw 原始角色字符串
+     * @return 角色枚举
+     */
     private RoleEnum parseRole(String raw) {
         if (raw == null || raw.isBlank()) {
             return RoleEnum.MEMBER;
@@ -197,6 +210,12 @@ public class UserServiceImpl implements UserService {
         }
     }
 
+    /**
+     * 将用户实体组装为成员管理列表摘要视图，并附加实时额度统计结果。
+     *
+     * @param user 用户持久化实体
+     * @return 成员摘要视图
+     */
     private UserSummaryResult toSummary(SysUser user) {
         long used = quotaService.getTodayUsedTokens(user);
         long limit = user.getDailyTokenLimit() != null ? user.getDailyTokenLimit() : -1L;

@@ -1,0 +1,37 @@
+[
+  {
+    "issueNumber": 1,
+    "title": "优惠券面额大于订单商品总价时实付金额为负，且过期/已用优惠券未校验",
+    "body": "### 问题描述\n1. 当用户使用面额大于商品总价的优惠券下单时，`OrderServiceImpl.createOrder` 计算出的 `payAmount` 会变成负数，导致产生负金额脏订单。\n2. `CouponServiceImpl.redeemCoupon` 未校验优惠券是否已过期或已被使用，过期券/重复核销直接抛出非预期错误或重复抵扣。\n\n### 期望行为\n- 实付金额下限应截断为 `BigDecimal.ZERO`；\n- 过期或非 `UNUSED` 状态的优惠券应抛出明确的 `BusinessException`（错误码 400）；\n- 补充对应边界单元测试。",
+    "state": "open",
+    "authorLogin": "qa-tester",
+    "labels": ["bug", "order", "coupon"],
+    "comments": [
+      {
+        "author": "lead-dev",
+        "body": "注意项目统一使用 BusinessException(400, msg) 表示业务校验失败，不要改抛 RuntimeException。"
+      }
+    ],
+    "htmlUrl": "local://demo-spring-boot-app/issues/1"
+  },
+  {
+    "issueNumber": 2,
+    "title": "用户注册接口手机号为空字符串或纯空格时未校验",
+    "body": "### 问题描述\n`UserServiceImpl.register` 仅判断了 `phone == null`，当传入空字符串 `\"\"` 或纯空格 `\"   \"` 时会放行并写入非法手机号，甚至在格式化脱敏时触发异常。\n\n### 期望行为\n- 对 `null`、空字符串、纯空格及非法手机号格式抛出 `BusinessException(400, ...)`；\n- 补充空值、空白串、合法与重复手机号的单元测试。",
+    "state": "open",
+    "authorLogin": "qa-tester",
+    "labels": ["bug", "user", "validation"],
+    "comments": [],
+    "htmlUrl": "local://demo-spring-boot-app/issues/2"
+  },
+  {
+    "issueNumber": 3,
+    "title": "查询不存在的订单 ID 时抛出空指针异常（NPE）",
+    "body": "### 问题描述\n调用 `OrderController.getOrder(id)` -> `OrderServiceImpl.getOrderDetail(id)` 查询不存在的订单时，未对 `orderRepository.findById(id)` 返回的 `null` 进行判断，直接访问 `order.getId()` 触发 `NullPointerException`。\n\n### 期望行为\n- 订单不存在时抛出 `BusinessException(404, \"订单不存在: \" + orderId)`；\n- 补充订单不存在场景的单元测试。",
+    "state": "open",
+    "authorLogin": "alice",
+    "labels": ["bug", "order", "npe"],
+    "comments": [],
+    "htmlUrl": "local://demo-spring-boot-app/issues/3"
+  }
+]

@@ -31,3 +31,6 @@ helix:
     settings-aes-key: test-aes-key-32-bytes-long-00001
   quota:
     default-daily-token-limit: 50000
+  workspace:
+    workspaces-dir: ./target/test-workspaces
+    demo-repo-dir: ../examples/demo-spring-boot-app
