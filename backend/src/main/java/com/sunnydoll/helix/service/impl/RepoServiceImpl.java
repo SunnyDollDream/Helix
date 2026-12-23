@@ -18,6 +18,7 @@ import com.sunnydoll.helix.pojo.model.resultEnum.RepoPlatformEnum;
 import com.sunnydoll.helix.pojo.model.resultEnum.ResultEnum;
 import com.sunnydoll.helix.service.ActivityService;
 import com.sunnydoll.helix.service.IssueService;
+import com.sunnydoll.helix.service.RepoIndexService;
 import com.sunnydoll.helix.service.RepoService;
 import com.sunnydoll.helix.service.SettingsService;
 import com.sunnydoll.helix.storage.GitRepoStorage;
@@ -48,6 +49,7 @@ public class RepoServiceImpl implements RepoService {
     private final GitRepoStorage gitRepoStorage;
     private final SettingsService settingsService;
     private final IssueService issueService;
+    private final RepoIndexService repoIndexService;
     private final ActivityService activityService;
 
     /**
@@ -62,7 +64,9 @@ public class RepoServiceImpl implements RepoService {
         if (repos.isEmpty()) {
             return CommonResult.success(List.of());
         }
+        // 去重后的仓库导入人 ID 集合，用于一次性批量查询避免 N+1
         Set<Long> creatorIds = repos.stream().map(CodeRepository::getCreatedBy).collect(Collectors.toSet());
+        // 用户 ID -> 用户实体查表（用于拼装导入人昵称）
         Map<Long, SysUser> userMap = sysUserMapper.selectByIds(creatorIds).stream()
                 .collect(Collectors.toMap(SysUser::getId, Function.identity()));
         List<RepoSummaryResult> result = repos.stream()
@@ -160,9 +164,18 @@ public class RepoServiceImpl implements RepoService {
             log.warn("导入仓库 {} 后自动同步 Issue 失败（可稍后手动重试）: {}", repo.getName(), ex.getMessage());
         }
 
+        // 导入完成后自动执行一次双螺旋代码索引；索引异常由 RepoIndexService 标记为 FAILED，不回滚已导入仓库
+        try {
+            repoIndexService.indexRepositoryInternal(repo);
+        } catch (Exception ex) {
+            log.warn("导入仓库 {} 后自动构建代码索引失败（可稍后手动重索引）: {}", repo.getName(), ex.getMessage());
+        }
+
         activityService.record(operatorId, "IMPORT_REPO", repo.getId(), null, null,
-                "导入代码仓库 " + repo.getName() + "（同步 " + syncedIssues + " 条 Issue）",
-                Map.of("platformType", repo.getPlatformType(), "branch", repo.getDefaultBranch(), "fileCount", repo.getFileCount()));
+                "导入代码仓库 " + repo.getName() + "（同步 " + syncedIssues + " 条 Issue，提取 "
+                        + (repo.getSymbolCount() != null ? repo.getSymbolCount() : 0) + " 个符号）",
+                Map.of("platformType", repo.getPlatformType(), "branch", repo.getDefaultBranch(),
+                        "fileCount", repo.getFileCount(), "symbolCount", repo.getSymbolCount() != null ? repo.getSymbolCount() : 0));
 
         SysUser creator = sysUserMapper.selectById(operatorId);
         return CommonResult.success(toSummary(repo, creator));
@@ -181,6 +194,8 @@ public class RepoServiceImpl implements RepoService {
         if (repo.getLocalBasePath() != null && !repo.getLocalBasePath().isBlank()) {
             gitRepoStorage.deleteMirror(repoId, Path.of(repo.getLocalBasePath()));
         }
+        // 同步级联清理 AST 符号、调用图、Git 演进与 Qdrant 向量索引数据，避免孤儿记录残留
+        repoIndexService.deleteRepoIndexData(repoId);
         repoIssueMapper.delete(new LambdaQueryWrapper<RepoIssue>().eq(RepoIssue::getRepoId, repoId));
         codeRepositoryMapper.deleteById(repoId);
 

@@ -28,8 +28,11 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 @Component
 public class RepoLockAspect {
 
+    /** 仓库主键 repoId -> 对应分段读写锁及活跃引用计数条目（由 ConcurrentHashMap.compute 桶锁保证原子回收） */
     private final ConcurrentHashMap<Long, LockEntry> locks = new ConcurrentHashMap<>();
+    /** 用于解析 @RepoLock 注解中 repoId 属性的 SpEL 表达式解析器 */
     private final ExpressionParser spelParser = new SpelExpressionParser();
+    /** 用于读取切点方法形参名称的参数名发现器 */
     private final ParameterNameDiscoverer nameDiscoverer = new DefaultParameterNameDiscoverer();
 
     /**

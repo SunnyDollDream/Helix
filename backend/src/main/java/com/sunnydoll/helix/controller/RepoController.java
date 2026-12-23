@@ -1,11 +1,19 @@
 package com.sunnydoll.helix.controller;
 
+import com.sunnydoll.helix.pojo.domain.contract.RepoProfile;
 import com.sunnydoll.helix.pojo.model.TokenModel;
 import com.sunnydoll.helix.pojo.model.request.repo.ImportRepoRequest;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
+import com.sunnydoll.helix.pojo.model.result.index.GitBlameLineResult;
+import com.sunnydoll.helix.pojo.model.result.index.GitCochangeItemResult;
+import com.sunnydoll.helix.pojo.model.result.index.HybridSearchHitResult;
+import com.sunnydoll.helix.pojo.model.result.index.SymbolCallContextResult;
 import com.sunnydoll.helix.pojo.model.result.repo.FileContentResult;
 import com.sunnydoll.helix.pojo.model.result.repo.FileTreeNodeResult;
+import com.sunnydoll.helix.pojo.model.result.repo.RepoIndexSummaryResult;
 import com.sunnydoll.helix.pojo.model.result.repo.RepoSummaryResult;
+import com.sunnydoll.helix.service.CodeRetrievalService;
+import com.sunnydoll.helix.service.RepoIndexService;
 import com.sunnydoll.helix.service.RepoService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -21,6 +29,8 @@ import java.util.List;
 public class RepoController {
 
     private final RepoService repoService;
+    private final RepoIndexService repoIndexService;
+    private final CodeRetrievalService codeRetrievalService;
 
     @GetMapping
     public CommonResult<List<RepoSummaryResult>> listRepos() {
@@ -55,5 +65,46 @@ public class RepoController {
     public CommonResult<FileContentResult> readFile(@PathVariable Long id,
                                                     @RequestParam String path) {
         return repoService.readFile(id, path);
+    }
+
+    @PostMapping("/{id}/reindex")
+    @PreAuthorize("hasRole('ADMIN')")
+    public CommonResult<RepoIndexSummaryResult> reindexRepo(@AuthenticationPrincipal TokenModel principal,
+                                                            @PathVariable Long id) {
+        return repoIndexService.reindexRepo(principal.getId(), id);
+    }
+
+    @GetMapping("/{id}/profile")
+    public CommonResult<RepoProfile> getRepoProfile(@PathVariable Long id) {
+        return repoIndexService.getRepoProfile(id);
+    }
+
+    @GetMapping("/{id}/search/hybrid")
+    public CommonResult<List<HybridSearchHitResult>> hybridSearch(@PathVariable Long id,
+                                                                  @RequestParam String query,
+                                                                  @RequestParam(defaultValue = "8") int topK) {
+        return codeRetrievalService.hybridSearchApi(id, query, topK);
+    }
+
+    @GetMapping("/{id}/symbols")
+    public CommonResult<List<SymbolCallContextResult>> findSymbols(@PathVariable Long id,
+                                                                   @RequestParam String query,
+                                                                   @RequestParam(defaultValue = "10") int limit) {
+        return codeRetrievalService.findSymbolAndCallsApi(id, query, limit);
+    }
+
+    @GetMapping("/{id}/evolution/cochange")
+    public CommonResult<List<GitCochangeItemResult>> getGitCochange(@PathVariable Long id,
+                                                                    @RequestParam String path,
+                                                                    @RequestParam(defaultValue = "10") int topK) {
+        return codeRetrievalService.getGitCochangeApi(id, path, topK);
+    }
+
+    @GetMapping("/{id}/evolution/blame")
+    public CommonResult<List<GitBlameLineResult>> getGitBlame(@PathVariable Long id,
+                                                              @RequestParam String path,
+                                                              @RequestParam(defaultValue = "1") int startLine,
+                                                              @RequestParam(defaultValue = "50") int endLine) {
+        return codeRetrievalService.getGitBlameContextApi(id, path, startLine, endLine);
     }
 }

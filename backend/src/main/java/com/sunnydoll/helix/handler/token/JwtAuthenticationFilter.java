@@ -24,6 +24,7 @@ import java.io.IOException;
 @RequiredArgsConstructor
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
+    /** HTTP Authorization 请求头中的 Bearer 令牌前缀 */
     private static final String BEARER_PREFIX = "Bearer ";
 
     private final SysUserMapper sysUserMapper;

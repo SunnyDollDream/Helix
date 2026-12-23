@@ -21,7 +21,9 @@ import java.util.Date;
 @Component
 public class JwtUtils {
 
+    /** 当前生效的 HS256 对称签名密钥（Spring 启动时由配置同步注入） */
     private static volatile SecretKey signingKey = deriveKey("helix-default-jwt-secret-key-2026");
+    /** JWT 访问令牌有效时长（单位：小时，默认 72 小时） */
     private static volatile long expireHours = 72;
 
     @Autowired

@@ -32,6 +32,7 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class IssueServiceImpl implements IssueService {
 
+    /** 维护任务终态状态集合（用于区分仍在进行中的防撞车活跃任务） */
     private static final Set<String> TERMINAL_TASK_STATUSES = Set.of(
             "COMPLETED", "NEED_HUMAN_REVIEW", "FAILED", "CANCELLED"
     );
@@ -121,7 +122,9 @@ public class IssueServiceImpl implements IssueService {
 
         // SQL 结果已按 maintenance_task.id DESC 排序，因此每个 issueNumber 首次出现即对应最新任务
         List<IssueTaskRow> taskRows = repoIssueMapper.listIssueTasks(repoId);
+        // issueNumber -> 当前仍在运行中的非终态任务徽章（用于防撞车高亮提示）
         Map<Integer, IssueTaskBadgeResult> activeMap = new HashMap<>();
+        // issueNumber -> 最近一条关联维护任务徽章（含已完成/失败任务）
         Map<Integer, IssueTaskBadgeResult> latestMap = new HashMap<>();
         for (IssueTaskRow row : taskRows) {
             IssueTaskBadgeResult badge = new IssueTaskBadgeResult(

@@ -1,5 +1,9 @@
 DROP TABLE IF EXISTS activity_log;
 DROP TABLE IF EXISTS maintenance_task;
+DROP TABLE IF EXISTS code_file_evolution;
+DROP TABLE IF EXISTS code_git_cochange;
+DROP TABLE IF EXISTS code_call_edge;
+DROP TABLE IF EXISTS code_symbol_node;
 DROP TABLE IF EXISTS repo_issue;
 DROP TABLE IF EXISTS code_repository;
 DROP TABLE IF EXISTS app_settings;
@@ -66,6 +70,53 @@ CREATE TABLE repo_issue (
     issue_updated_at   DATETIME     NULL,
     synced_at          DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT uk_repo_issue UNIQUE (repo_id, issue_number)
+);
+
+CREATE TABLE code_symbol_node (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    repo_id            BIGINT       NOT NULL,
+    file_path          VARCHAR(512) NOT NULL,
+    package_name       VARCHAR(255) NULL,
+    class_name         VARCHAR(255) NOT NULL,
+    symbol_type        VARCHAR(32)  NOT NULL,
+    symbol_name        VARCHAR(255) NOT NULL,
+    signature          VARCHAR(512) NULL,
+    annotations_json   CLOB         NULL,
+    super_types_json   CLOB         NULL,
+    start_line         INT          NOT NULL,
+    end_line           INT          NOT NULL,
+    javadoc_summary    CLOB         NULL,
+    is_core_business   TINYINT(1)   NOT NULL DEFAULT 0
+);
+
+CREATE TABLE code_call_edge (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    repo_id            BIGINT       NOT NULL,
+    caller_symbol_id   BIGINT       NOT NULL,
+    callee_symbol_id   BIGINT       NOT NULL,
+    edge_type          VARCHAR(32)  NOT NULL DEFAULT 'DIRECT_CALL'
+);
+
+CREATE TABLE code_git_cochange (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    repo_id            BIGINT       NOT NULL,
+    file_a             VARCHAR(512) NOT NULL,
+    file_b             VARCHAR(512) NOT NULL,
+    cochange_count     INT          NOT NULL DEFAULT 0,
+    confidence         DECIMAL(5,4) NOT NULL DEFAULT 0.0000
+);
+
+CREATE TABLE code_file_evolution (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    repo_id            BIGINT       NOT NULL,
+    file_path          VARCHAR(512) NOT NULL,
+    commit_count       INT          NOT NULL DEFAULT 0,
+    bugfix_count       INT          NOT NULL DEFAULT 0,
+    hotspot_score      DECIMAL(6,4) NOT NULL DEFAULT 0.0000,
+    last_commit_hash   VARCHAR(64)  NULL,
+    last_commit_msg    VARCHAR(512) NULL,
+    last_modified_at   DATETIME     NULL,
+    CONSTRAINT uk_evo_repo_file UNIQUE (repo_id, file_path)
 );
 
 CREATE TABLE maintenance_task (

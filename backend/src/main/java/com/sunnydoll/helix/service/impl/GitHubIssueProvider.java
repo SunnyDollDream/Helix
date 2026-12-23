@@ -32,7 +32,9 @@ import java.util.List;
 @RequiredArgsConstructor
 public class GitHubIssueProvider implements GitPlatformIssueProvider {
 
+    /** GitHub REST API v3 基础端点地址 */
     private static final String GITHUB_API_BASE = "https://api.github.com";
+    /** 单条 Issue 同步时最多抓取的关键评论条数上限 */
     private static final int MAX_COMMENTS_PER_ISSUE = 5;
 
     private final SettingsService settingsService;
@@ -70,6 +72,7 @@ public class GitHubIssueProvider implements GitPlatformIssueProvider {
                 return List.of();
             }
             LocalDateTime now = LocalDateTime.now();
+            // 过滤掉 Pull Request 后的有效 Issue 实体结果列表
             List<RepoIssue> list = new ArrayList<>();
             for (JsonNode node : array) {
                 // GitHub /issues 接口会包含 Pull Request，需过滤

@@ -4,6 +4,7 @@ import com.sunnydoll.helix.annotation.RepoLock;
 import com.sunnydoll.helix.annotation.RepoLock.LockType;
 import com.sunnydoll.helix.config.HelixProperties;
 import com.sunnydoll.helix.exception.HelixBaseException;
+import com.sunnydoll.helix.pojo.model.result.index.GitBlameLineResult;
 import com.sunnydoll.helix.pojo.model.result.repo.FileContentResult;
 import com.sunnydoll.helix.pojo.model.result.repo.FileTreeNodeResult;
 import com.sunnydoll.helix.pojo.model.resultEnum.ResultEnum;
@@ -12,18 +13,32 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.jgit.api.CloneCommand;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.PullCommand;
+import org.eclipse.jgit.blame.BlameResult;
+import org.eclipse.jgit.diff.DiffEntry;
+import org.eclipse.jgit.diff.DiffFormatter;
+import org.eclipse.jgit.diff.RawText;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.PersonIdent;
+import org.eclipse.jgit.revwalk.RevCommit;
+import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
+import org.eclipse.jgit.treewalk.AbstractTreeIterator;
+import org.eclipse.jgit.treewalk.CanonicalTreeParser;
+import org.eclipse.jgit.treewalk.EmptyTreeIterator;
+import org.eclipse.jgit.util.io.DisabledOutputStream;
 import org.springframework.stereotype.Repository;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Set;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -37,8 +52,23 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 public class GitRepoStorage {
 
+    /** 遍历目录树、源码快照与文件计数时忽略的元数据与构建产物目录集合 */
     private static final Set<String> IGNORED_DIRS = Set.of(".git", "target", "node_modules", ".idea", ".mvn", "build");
-    private static final long MAX_READ_FILE_BYTES = 1024L * 1024L; // 1MB
+    /** 允许参与仓库全文关键字检索的源码与配置文件扩展名白名单 */
+    private static final Set<String> SEARCHABLE_EXTENSIONS = Set.of(".java", ".xml", ".yml", ".yaml", ".properties", ".sql");
+    /** 单文件只读预览与 AST 快照读取的体积上限（1MB） */
+    private static final long MAX_READ_FILE_BYTES = 1024L * 1024L;
+    /** 参与全文行级文本检索的单文件体积上限（512KB） */
+    private static final long MAX_SEARCH_FILE_BYTES = 512L * 1024L;
+    /** 演进挖掘时过滤大规模格式化/批量迁移提交的文件数阈值 */
+    private static final int MAX_BULK_COMMIT_FILES = 30;
+    /** 提取历史 Bugfix 精简 Unified Diff 的最大变更文件数上限 */
+    private static final int MAX_BUGFIX_DIFF_FILES = 6;
+    /** 单条历史 Bugfix 提交 Unified Diff 摘要截断字符上限 */
+    private static final int MAX_BUGFIX_DIFF_CHARS = 1500;
+    /** 单次 Git Blame 查询允许返回的最大代码行窗口长度 */
+    private static final int MAX_BLAME_WINDOW_LINES = 200;
+    /** 从 pom.xml 中提取 Java 编译版本号的正则表达式 */
     private static final Pattern JDK_VERSION_PATTERN = Pattern.compile(
             "<(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.source)>\\s*([^<\\s]+)\\s*</");
 
@@ -61,6 +91,86 @@ public class GitRepoStorage {
             String jdkVersion,
             /** 过滤忽略目录后的有效文件总数 */
             int fileCount
+    ) {
+    }
+
+    /**
+     * 内存快照中的单个 Java 源码文件。
+     *
+     * @param relativePath 仓库内规范化相对路径（统一正斜杠）
+     * @param content      文件 UTF-8 源码内容
+     */
+    public record JavaSourceFile(
+            /** 仓库内规范化相对路径（统一正斜杠） */
+            String relativePath,
+            /** 文件 UTF-8 源码内容 */
+            String content
+    ) {
+    }
+
+    /**
+     * 在读锁保护下一次性采样的仓库源码内存快照，供后续 AST 解析在锁外无阻塞运行。
+     *
+     * @param headCommitHash 当前基线 HEAD 提交 SHA-1 哈希
+     * @param pomXmlContent  根目录 pom.xml 原文内容
+     * @param totalFileCount 过滤忽略目录后的全部常规文件总数
+     * @param javaFiles      所有非忽略目录内的 Java 源码文件快照列表
+     */
+    public record RepoSourceSnapshot(
+            /** 当前基线 HEAD 提交 SHA-1 哈希 */
+            String headCommitHash,
+            /** 根目录 pom.xml 原文内容 */
+            String pomXmlContent,
+            /** 过滤忽略目录后的全部常规文件总数 */
+            int totalFileCount,
+            /** 所有非忽略目录内的 Java 源码文件快照列表 */
+            List<JavaSourceFile> javaFiles
+    ) {
+    }
+
+    /**
+     * JGit 历史扫描提取的单条有效非合并提交记录。
+     *
+     * @param commitHash         提交完整 SHA-1 哈希
+     * @param author             提交作者名称
+     * @param committedAt        提交本地时间
+     * @param shortMessage       首行简短提交信息
+     * @param fullMessage        完整提交说明
+     * @param changedFiles       本次提交涉及的规范化变更文件路径列表
+     * @param unifiedDiffSummary 命中缺陷修复规则且文件数不超限时的精简 Unified Diff（否则为 null）
+     */
+    public record CommitHistoryEntry(
+            /** 提交完整 SHA-1 哈希 */
+            String commitHash,
+            /** 提交作者名称 */
+            String author,
+            /** 提交本地时间 */
+            LocalDateTime committedAt,
+            /** 首行简短提交信息 */
+            String shortMessage,
+            /** 完整提交说明 */
+            String fullMessage,
+            /** 本次提交涉及的规范化变更文件路径列表 */
+            List<String> changedFiles,
+            /** 命中缺陷修复规则时的精简 Unified Diff（否则为 null） */
+            String unifiedDiffSummary
+    ) {
+    }
+
+    /**
+     * 仓库文本关键字行级检索命中项。
+     *
+     * @param filePath    命中文件的仓库内相对路径
+     * @param lineNumber  命中行号（1-based）
+     * @param lineContent 裁剪后的命中行文本内容
+     */
+    public record TextSearchMatch(
+            /** 命中文件的仓库内相对路径 */
+            String filePath,
+            /** 命中行号（1-based） */
+            int lineNumber,
+            /** 裁剪后的命中行文本内容 */
+            String lineContent
     ) {
     }
 
@@ -223,6 +333,299 @@ public class GitRepoStorage {
             return new FileContentResult(normalizedRel, content, lines);
         } catch (IOException ex) {
             throw new HelixBaseException(ResultEnum.FAILURE, "读取文件失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 写锁保护：对远端镜像仓库执行 {@code git pull} 同步最新基线提交；离线本地演示仓库无 origin 时直接返回当前 HEAD。
+     *
+     * @param repoId    仓库 ID
+     * @param mirrorDir 本地镜像目录路径
+     * @param branch    目标基线分支名
+     * @param pat       可选访问令牌（私有库使用）
+     * @return 同步后的最新 HEAD Commit SHA-1 哈希
+     */
+    @RepoLock(LockType.WRITE)
+    public String syncRemoteMirror(Long repoId, Path mirrorDir, String branch, String pat) {
+        try (Git git = Git.open(mirrorDir.toFile())) {
+            String remoteUrl = git.getRepository().getConfig().getString("remote", "origin", "url");
+            if (remoteUrl == null || remoteUrl.isBlank()) {
+                return readHeadCommitHash(mirrorDir);
+            }
+            PullCommand pull = git.pull()
+                    .setRemote("origin")
+                    .setRemoteBranchName(branch);
+            if (pat != null && !pat.isBlank()) {
+                pull.setCredentialsProvider(new UsernamePasswordCredentialsProvider("x-access-token", pat));
+            }
+            pull.call();
+            return readHeadCommitHash(mirrorDir);
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "拉取远端仓库最新基线失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 读锁保护：一次性读取根目录 {@code pom.xml} 与全部有效 {@code .java} 源码内容到内存快照，便于锁外执行 AST 解析与向量化。
+     *
+     * @param repoId    仓库 ID
+     * @param mirrorDir 本地镜像目录路径
+     * @return 仓库源码内存快照
+     */
+    @RepoLock(LockType.READ)
+    public RepoSourceSnapshot snapshotRepoSources(Long repoId, Path mirrorDir) {
+        Path normalizedRoot = mirrorDir.toAbsolutePath().normalize();
+        Path pomPath = normalizedRoot.resolve("pom.xml");
+        if (!Files.exists(pomPath)) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM, "目标仓库根目录缺少 pom.xml，仅支持 Java Maven 项目");
+        }
+        try {
+            String pomXml = Files.readString(pomPath, StandardCharsets.UTF_8);
+            // 读锁内采集到的全部有效 Java 源码内存快照列表
+            List<JavaSourceFile> javaFiles = new ArrayList<>();
+            // 仓库内排除忽略目录后的常规文件总数
+            int totalFiles = 0;
+            try (Stream<Path> stream = Files.walk(normalizedRoot)) {
+                List<Path> regularFiles = stream
+                        .filter(Files::isRegularFile)
+                        .filter(p -> !isUnderIgnoredDir(normalizedRoot, p))
+                        .sorted()
+                        .toList();
+                totalFiles = regularFiles.size();
+                for (Path file : regularFiles) {
+                    String name = file.getFileName().toString();
+                    if (name.endsWith(".java") && safeFileSize(file) <= MAX_READ_FILE_BYTES) {
+                        String rel = normalizedRoot.relativize(file).toString().replace('\\', '/');
+                        javaFiles.add(new JavaSourceFile(rel, Files.readString(file, StandardCharsets.UTF_8)));
+                    }
+                }
+            }
+            return new RepoSourceSnapshot(readHeadCommitHash(normalizedRoot), pomXml, totalFiles, javaFiles);
+        } catch (IOException ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "读取仓库源码快照失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 读锁保护：通过 JGit {@link RevWalk} 扫描最近 N 次提交历史，自动过滤合并提交与超大规模格式化提交，并为缺陷修复提交提取精简 Unified Diff。
+     *
+     * @param repoId        仓库 ID
+     * @param mirrorDir     本地镜像目录路径
+     * @param maxCommits    最大扫描提交数
+     * @param bugfixPattern 用于识别缺陷修复提交信息的正则表达式
+     * @return 按时间由新到旧排列的有效提交历史列表
+     */
+    @RepoLock(LockType.READ)
+    public List<CommitHistoryEntry> scanCommitHistory(Long repoId, Path mirrorDir, int maxCommits, Pattern bugfixPattern) {
+        int safeLimit = Math.max(maxCommits, 1);
+        try (Git git = Git.open(mirrorDir.toFile())) {
+            org.eclipse.jgit.lib.Repository repository = git.getRepository();
+            ObjectId headId = repository.resolve("HEAD");
+            if (headId == null) {
+                return List.of();
+            }
+            // 收集到的有效非合并历史提交条目列表（按时间由新到旧）
+            List<CommitHistoryEntry> entries = new ArrayList<>();
+            try (RevWalk revWalk = new RevWalk(repository);
+                 ObjectReader reader = repository.newObjectReader()) {
+                revWalk.markStart(revWalk.parseCommit(headId));
+                // 已遍历的原始 Commit 总数计数器（用于受控截断扫描深度）
+                int visited = 0;
+                for (RevCommit commit : revWalk) {
+                    if (visited >= safeLimit) {
+                        break;
+                    }
+                    visited++;
+                    // 排除 Merge Commit，避免将多分支聚合噪声计入文件共变图与热点统计
+                    if (commit.getParentCount() > 1) {
+                        continue;
+                    }
+                    List<String> changedFiles = extractChangedFiles(repository, reader, commit);
+                    // 跳过空提交及一次性改动超过 30 个文件的大规模格式化/迁移提交
+                    if (changedFiles.isEmpty() || changedFiles.size() > MAX_BULK_COMMIT_FILES) {
+                        continue;
+                    }
+                    String fullMsg = commit.getFullMessage() != null ? commit.getFullMessage().trim() : "";
+                    String shortMsg = commit.getShortMessage() != null ? commit.getShortMessage().trim() : "";
+                    String author = commit.getAuthorIdent() != null ? commit.getAuthorIdent().getName() : "unknown";
+                    // JGit RevCommit.getCommitTime() 返回 Unix 纪元秒而非毫秒
+                    LocalDateTime committedAt = Instant.ofEpochSecond(commit.getCommitTime())
+                            .atZone(ZoneId.systemDefault())
+                            .toLocalDateTime();
+                    String diffSummary = null;
+                    if (bugfixPattern != null
+                            && bugfixPattern.matcher(fullMsg).find()
+                            && changedFiles.size() <= MAX_BUGFIX_DIFF_FILES) {
+                        diffSummary = formatCommitDiff(repository, reader, commit);
+                    }
+                    entries.add(new CommitHistoryEntry(
+                            commit.getName(), author, committedAt, shortMsg, fullMsg, changedFiles, diffSummary));
+                }
+            }
+            return entries;
+        } catch (Exception ex) {
+            log.warn("扫描仓库 {} Git 提交历史失败: {}", repoId, ex.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 读锁保护：对仓库内指定文件的行区间执行 {@code git blame}，并合并相邻且归属同一提交的连续代码段。
+     *
+     * @param repoId       仓库 ID
+     * @param mirrorDir    本地镜像目录路径
+     * @param relativePath 仓库内相对路径
+     * @param startLine    起始行号（1-based，含）
+     * @param endLine      结束行号（1-based，含）
+     * @return 按行号升序合并后的 Blame 提交归属段落列表
+     */
+    @RepoLock(LockType.READ)
+    public List<GitBlameLineResult> blameLineRange(Long repoId, Path mirrorDir, String relativePath, int startLine, int endLine) {
+        Path normalizedRoot = mirrorDir.toAbsolutePath().normalize();
+        Path target = WorkspacePathUtils.resolveSafePath(normalizedRoot, relativePath);
+        if (!Files.exists(target) || Files.isDirectory(target)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "文件不存在: " + relativePath);
+        }
+        String normalizedRel = normalizedRoot.relativize(target).toString().replace('\\', '/');
+        try (Git git = Git.open(normalizedRoot.toFile())) {
+            BlameResult blame = git.blame().setFilePath(normalizedRel).call();
+            if (blame == null || blame.getResultContents() == null || blame.getResultContents().size() == 0) {
+                return List.of();
+            }
+            RawText rawText = blame.getResultContents();
+            int totalLines = rawText.size();
+            int safeStart = Math.max(1, Math.min(startLine, totalLines));
+            int safeEnd = Math.max(safeStart, Math.min(endLine, totalLines));
+            if (safeEnd - safeStart + 1 > MAX_BLAME_WINDOW_LINES) {
+                safeEnd = safeStart + MAX_BLAME_WINDOW_LINES - 1;
+            }
+
+            // 将相邻且归属同一个 Commit 的代码行归并为紧凑段落，减少返回冗余
+            // 合并后的 Blame 连续代码段结果列表
+            List<GitBlameLineResult> segments = new ArrayList<>();
+            // 当前正在归并的连续段起始行号（1-based）
+            int segStart = safeStart;
+            // 当前连续段归属的 Git Commit 对象
+            RevCommit segCommit = blame.getSourceCommit(safeStart - 1);
+            // 当前连续段累计拼接的源码预览缓冲（上限 400 字符）
+            StringBuilder preview = new StringBuilder();
+            for (int line = safeStart; line <= safeEnd; line++) {
+                RevCommit current = blame.getSourceCommit(line - 1);
+                String currentHash = current != null ? current.getName() : "UNCOMMITTED";
+                String segHash = segCommit != null ? segCommit.getName() : "UNCOMMITTED";
+                if (line > safeStart && !Objects.equals(currentHash, segHash)) {
+                    segments.add(buildBlameSegment(segStart, line - 1, segCommit, preview.toString()));
+                    segStart = line;
+                    segCommit = current;
+                    preview.setLength(0);
+                }
+                if (preview.length() < 400) {
+                    if (!preview.isEmpty()) {
+                        preview.append('\n');
+                    }
+                    preview.append(line).append(": ").append(rawText.getString(line - 1));
+                }
+            }
+            segments.add(buildBlameSegment(segStart, safeEnd, segCommit, preview.toString()));
+            return segments;
+        } catch (HelixBaseException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "执行 Git Blame 失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 读锁保护：在仓库的非忽略源码与配置文件中按关键词执行大小写不敏感的逐行全文检索。
+     *
+     * @param repoId    仓库 ID
+     * @param mirrorDir 本地镜像目录路径
+     * @param keywords  待检索的关键词列表（小写）
+     * @param maxHits   最大命中行数上限
+     * @return 命中的文件行列表
+     */
+    @RepoLock(LockType.READ)
+    public List<TextSearchMatch> searchTextInMirror(Long repoId, Path mirrorDir, List<String> keywords, int maxHits) {
+        if (keywords == null || keywords.isEmpty() || maxHits <= 0) {
+            return List.of();
+        }
+        Path normalizedRoot = mirrorDir.toAbsolutePath().normalize();
+        if (!Files.exists(normalizedRoot)) {
+            return List.of();
+        }
+        // 关键词逐行全文检索命中结果列表（受 maxHits 截断）
+        List<TextSearchMatch> matches = new ArrayList<>();
+        try (Stream<Path> stream = Files.walk(normalizedRoot)) {
+            List<Path> files = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> !isUnderIgnoredDir(normalizedRoot, p))
+                    .filter(this::isSearchableFile)
+                    .filter(p -> safeFileSize(p) <= MAX_SEARCH_FILE_BYTES)
+                    .sorted()
+                    .toList();
+            for (Path file : files) {
+                if (matches.size() >= maxHits) {
+                    break;
+                }
+                String rel = normalizedRoot.relativize(file).toString().replace('\\', '/');
+                List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+                for (int i = 0; i < lines.size() && matches.size() < maxHits; i++) {
+                    String lower = lines.get(i).toLowerCase(Locale.ROOT);
+                    for (String kw : keywords) {
+                        if (lower.contains(kw)) {
+                            String trimmed = lines.get(i).trim();
+                            if (trimmed.length() > 200) {
+                                trimmed = trimmed.substring(0, 200) + "...";
+                            }
+                            matches.add(new TextSearchMatch(rel, i + 1, trimmed));
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (IOException ex) {
+            log.warn("仓库 {} 全文文本检索异常: {}", repoId, ex.getMessage());
+        }
+        return matches;
+    }
+
+    /**
+     * 读锁保护：安全读取指定文件在行区间 {@code [startLine, endLine]} 的源码预览并按最大字符数裁剪。
+     *
+     * @param repoId       仓库 ID
+     * @param mirrorDir    本地镜像目录路径
+     * @param relativePath 仓库内相对路径
+     * @param startLine    起始行号（1-based）
+     * @param endLine      结束行号（1-based）
+     * @param maxChars     最大返回字符数
+     * @return 裁剪后的代码片段（读取失败返回空串）
+     */
+    @RepoLock(LockType.READ)
+    public String readLineWindow(Long repoId, Path mirrorDir, String relativePath, int startLine, int endLine, int maxChars) {
+        try {
+            Path target = WorkspacePathUtils.resolveSafePath(mirrorDir, relativePath);
+            if (!Files.exists(target) || Files.isDirectory(target)) {
+                return "";
+            }
+            List<String> lines = Files.readAllLines(target, StandardCharsets.UTF_8);
+            if (lines.isEmpty()) {
+                return "";
+            }
+            int from = Math.max(1, Math.min(startLine, lines.size()));
+            int to = Math.max(from, Math.min(endLine, lines.size()));
+            StringBuilder sb = new StringBuilder();
+            for (int line = from; line <= to; line++) {
+                if (!sb.isEmpty()) {
+                    sb.append('\n');
+                }
+                sb.append(lines.get(line - 1));
+                if (sb.length() >= maxChars) {
+                    return sb.substring(0, maxChars) + "\n...";
+                }
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            return "";
         }
     }
 
@@ -410,5 +813,141 @@ public class GitRepoStorage {
         } catch (IOException ex) {
             log.warn("清理目录失败: {}, err={}", dir, ex.getMessage());
         }
+    }
+
+    /**
+     * 提取单个非合并提交相对其父提交（或根提交空树）的变更文件列表，过滤忽略目录与 {@code /dev/null}。
+     *
+     * @param repository JGit 仓库实例
+     * @param reader     对象读取器
+     * @param commit     目标提交
+     * @return 去重有序的变更文件相对路径列表
+     * @throws IOException 树对比读取异常
+     */
+    private List<String> extractChangedFiles(org.eclipse.jgit.lib.Repository repository,
+                                             ObjectReader reader,
+                                             RevCommit commit) throws IOException {
+        AbstractTreeIterator oldTree = buildParentTreeIterator(reader, commit);
+        CanonicalTreeParser newTree = new CanonicalTreeParser();
+        newTree.reset(reader, commit.getTree().getId());
+
+        // 本次提交涉及的去重有序变更文件相对路径集合
+        Set<String> files = new LinkedHashSet<>();
+        try (DiffFormatter formatter = new DiffFormatter(DisabledOutputStream.INSTANCE)) {
+            formatter.setRepository(repository);
+            formatter.setDetectRenames(true);
+            for (DiffEntry entry : formatter.scan(oldTree, newTree)) {
+                String path = entry.getChangeType() == DiffEntry.ChangeType.DELETE
+                        ? entry.getOldPath()
+                        : entry.getNewPath();
+                if (path == null || path.isBlank() || DiffEntry.DEV_NULL.equals(path)) {
+                    continue;
+                }
+                String normalized = path.replace('\\', '/');
+                if (!isIgnoredRelPath(normalized)) {
+                    files.add(normalized);
+                }
+            }
+        }
+        return new ArrayList<>(files);
+    }
+
+    /**
+     * 为缺陷修复提交生成精简版 Unified Diff 文本（上下文 2 行，超长按 {@value #MAX_BUGFIX_DIFF_CHARS} 字符截断）。
+     *
+     * @param repository JGit 仓库实例
+     * @param reader     对象读取器
+     * @param commit     缺陷修复提交
+     * @return 精简后的 Unified Diff 字符串
+     * @throws IOException Diff 生成异常
+     */
+    private String formatCommitDiff(org.eclipse.jgit.lib.Repository repository,
+                                    ObjectReader reader,
+                                    RevCommit commit) throws IOException {
+        AbstractTreeIterator oldTree = buildParentTreeIterator(reader, commit);
+        CanonicalTreeParser newTree = new CanonicalTreeParser();
+        newTree.reset(reader, commit.getTree().getId());
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (DiffFormatter formatter = new DiffFormatter(out)) {
+            formatter.setRepository(repository);
+            formatter.setContext(2);
+            List<DiffEntry> entries = formatter.scan(oldTree, newTree);
+            formatter.format(entries);
+        }
+        String diff = out.toString(StandardCharsets.UTF_8);
+        if (diff.length() > MAX_BUGFIX_DIFF_CHARS) {
+            return diff.substring(0, MAX_BUGFIX_DIFF_CHARS) + "\n... [truncated]";
+        }
+        return diff;
+    }
+
+    /**
+     * 构造提交的父树迭代器：对于无父提交的初始根提交返回 {@link EmptyTreeIterator}，保证首提交文件也被纳入统计。
+     *
+     * @param reader 对象读取器
+     * @param commit 目标提交
+     * @return 父提交对应的树迭代器
+     * @throws IOException 读取父树对象失败时抛出
+     */
+    private AbstractTreeIterator buildParentTreeIterator(ObjectReader reader, RevCommit commit) throws IOException {
+        if (commit.getParentCount() == 0) {
+            return new EmptyTreeIterator();
+        }
+        CanonicalTreeParser parentTree = new CanonicalTreeParser();
+        parentTree.reset(reader, commit.getParent(0).getTree().getId());
+        return parentTree;
+    }
+
+    /**
+     * 判断规范化后的相对路径是否包含受忽略目录段（如 {@code .git}、{@code target}）。
+     *
+     * @param normalizedPath 统一正斜杠的相对路径
+     * @return 若命中忽略目录返回 true
+     */
+    private boolean isIgnoredRelPath(String normalizedPath) {
+        for (String part : normalizedPath.split("/")) {
+            if (IGNORED_DIRS.contains(part)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 将连续行区间的 Blame 提交元数据封装为 {@link GitBlameLineResult} 段落视图。
+     *
+     * @param startLine 起始行号（1-based）
+     * @param endLine   结束行号（1-based）
+     * @param commit    归属提交对象（未提交修改时可能为 null）
+     * @param preview   对应代码预览文本
+     * @return Blame 段落视图
+     */
+    private GitBlameLineResult buildBlameSegment(int startLine, int endLine, RevCommit commit, String preview) {
+        if (commit == null) {
+            return new GitBlameLineResult(startLine, endLine, "UNCOMMITTED", "local", null, "工作区未提交变更", preview);
+        }
+        String author = commit.getAuthorIdent() != null ? commit.getAuthorIdent().getName() : "unknown";
+        LocalDateTime committedAt = Instant.ofEpochSecond(commit.getCommitTime())
+                .atZone(ZoneId.systemDefault())
+                .toLocalDateTime();
+        String msg = commit.getShortMessage() != null ? commit.getShortMessage().trim() : "";
+        return new GitBlameLineResult(startLine, endLine, commit.getName(), author, committedAt, msg, preview);
+    }
+
+    /**
+     * 判断文件扩展名是否属于允许全文检索的源码或配置文件类型。
+     *
+     * @param path 目标文件路径
+     * @return 是否可参与全文检索
+     */
+    private boolean isSearchableFile(Path path) {
+        String name = path.getFileName().toString().toLowerCase(Locale.ROOT);
+        for (String ext : SEARCHABLE_EXTENSIONS) {
+            if (name.endsWith(ext)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

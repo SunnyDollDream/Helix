@@ -15,6 +15,7 @@ import java.util.Map;
 @Component
 public class JsonUtils {
 
+    /** 静态持有的 Jackson 3 ObjectMapper（Spring 启动后自动替换为容器配置的全局实例） */
     private static volatile ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired

@@ -24,7 +24,9 @@ import java.util.List;
 @Component
 public class LocalDemoIssueProvider implements GitPlatformIssueProvider {
 
+    /** 内置演示靶场根目录下的离线 Issue 清单文件名 */
     private static final String DEMO_ISSUES_FILE = ".demo-issues.json";
+    /** 解析本地演示 JSON 文件使用的 Jackson 3 映射器 */
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     /**
@@ -58,6 +60,7 @@ public class LocalDemoIssueProvider implements GitPlatformIssueProvider {
                 return List.of();
             }
             LocalDateTime now = LocalDateTime.now();
+            // 从本地演示清单解析出的离线 Issue 实体列表
             List<RepoIssue> result = new ArrayList<>();
             for (JsonNode node : root) {
                 // 逐条解析内置演示 JSON 中的 Issue 定义，缺失字段使用安全默认值兜底

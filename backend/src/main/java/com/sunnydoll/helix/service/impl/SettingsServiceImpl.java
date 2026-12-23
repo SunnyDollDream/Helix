@@ -25,13 +25,21 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class SettingsServiceImpl implements SettingsService {
 
+    /** 配置键：默认模型预设（PRO / FLASH） */
     public static final String KEY_DEFAULT_MODEL_PRESET = "default_model_preset";
+    /** 配置键：单任务默认最大自动修复轮次 */
     public static final String KEY_DEFAULT_MAX_REPAIR_ROUNDS = "default_max_repair_rounds";
+    /** 配置键：单任务最大 LLM 调用次数熔断阈值 */
     public static final String KEY_MAX_LLM_CALLS_PER_TASK = "max_llm_calls_per_task";
+    /** 配置键：静态高风险修改文件数阈值 */
     public static final String KEY_RISK_FILE_THRESHOLD = "risk_file_threshold";
+    /** 配置键：Git 共变遗漏预警置信度阈值 */
     public static final String KEY_RISK_COCHANGE_CONFIDENCE = "risk_cochange_confidence";
+    /** 配置键：新建普通成员默认每日 Token 配额上限 */
     public static final String KEY_DEFAULT_DAILY_TOKEN_LIMIT = "default_daily_token_limit";
+    /** 配置键：仓库索引时扫描的历史 Git 提交数量上限 */
     public static final String KEY_GIT_HISTORY_SCAN_LIMIT = "git_history_scan_limit";
+    /** 配置键：AES-GCM 加密存储的 GitHub Personal Access Token */
     public static final String KEY_GITHUB_PAT = "github_pat";
 
     private final AppSettingMapper appSettingMapper;
@@ -57,6 +65,7 @@ public class SettingsServiceImpl implements SettingsService {
      */
     @Override
     public CommonResult<SettingsResult> updateSettings(Long operatorId, UpdateSettingsRequest request) {
+        // 本次实际发生变更的配置项明细（配置键 -> 变更后安全值/状态标记，用于记录团队审计动态）
         Map<String, Object> changed = new LinkedHashMap<>();
 
         if (request.defaultModelPreset() != null) {
