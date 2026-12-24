@@ -6,6 +6,8 @@ import com.sunnydoll.helix.pojo.model.result.index.HybridSearchHitResult;
 import com.sunnydoll.helix.pojo.model.result.index.SimilarFixCommitResult;
 import com.sunnydoll.helix.service.CodeRetrievalService;
 import com.sunnydoll.helix.storage.VectorIndexStorage;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
@@ -22,6 +24,9 @@ import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -252,6 +257,131 @@ class RepoIndexingAndHybridRetrievalIntegrationTest {
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM code_git_cochange WHERE repo_id = ?", Integer.class, repoId)).isEqualTo(0);
         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM code_file_evolution WHERE repo_id = ?", Integer.class, repoId)).isEqualTo(0);
         assertThat(repoLockAspect.activeLockCount()).isEqualTo(0);
+    }
+
+    @Test
+    void threeLayerBugfixCommitDetectionWithIssueLabelAndDiffHeuristics() throws Exception {
+        String adminToken = loginAndGetToken("admin", "admin123");
+
+        // 1. 导入内置靶场，基线 3 次提交中仅 Commit 2 命中第一层正则（bugfixCommits == 1）
+        MvcResult importResp = mockMvc.perform(post("/api/repos/import")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"repoUrl\":\"LOCAL_DEMO\",\"name\":\"helix-demo-3layer-bugfix\"}"))
+                .andExpect(status().isOk())
+                .andReturn();
+        long repoId = objectMapper.readTree(importResp.getResponse().getContentAsString())
+                .path("data").path("id").asLong();
+
+        try {
+            String localBasePath = jdbcTemplate.queryForObject(
+                    "SELECT local_base_path FROM code_repository WHERE id = ?", String.class, repoId);
+            Path mirrorDir = Path.of(localBasePath);
+
+            // 2. 向本地镜像追加 6 条模拟提交，全面验证三层正向命中与第一层/第三层负向降噪过滤
+            try (Git git = Git.open(mirrorDir.toFile())) {
+                PersonIdent dev = new PersonIdent("Charlie", "charlie@helix.local");
+
+                // Commit D（第一层中文词库命中）：普通字符串改动（不触发第三层），通过中文“修复”命中第一层
+                Path orderServiceImpl = mirrorDir.resolve("src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java");
+                String orderSvcSrc = Files.readString(orderServiceImpl, StandardCharsets.UTF_8);
+                String patchedOrderSvc = orderSvcSrc.replace("\"Order#\"", "\"Order-\"");
+                Files.writeString(orderServiceImpl, patchedOrderSvc, StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("修复订单详情编号拼接格式错误").call();
+
+                // Commit E1（第一层负向降噪：docs: fix typo + 纯注释行）-> 不应被误判为 Bugfix
+                Path orderRepo = mirrorDir.resolve("src/main/java/com/demo/mall/repository/OrderRepository.java");
+                String repoSrc = Files.readString(orderRepo, StandardCharsets.UTF_8);
+                Files.writeString(orderRepo, repoSrc + "\n// fix comment typo in repository\n", StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/main/java/com/demo/mall/repository/OrderRepository.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("docs: fix typo in repository comment").call();
+
+                // Commit E2（第一层负向降噪：仅改动 src/test 测试夹具且含“修复”）-> 不应被误判为业务 Bugfix
+                Path orderServiceTest = mirrorDir.resolve("src/test/java/com/demo/mall/service/OrderServiceTest.java");
+                String testSrc = Files.readString(orderServiceTest, StandardCharsets.UTF_8);
+                String touchedTestSrc = testSrc.replace("SAVE20", "SAVE20");
+                Files.writeString(orderServiceTest, touchedTestSrc.replace("assertNotNull(order.getId());",
+                        "assertNotNull(order.getId());\n        assertNotNull(order.getPayAmount());"), StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/test/java/com/demo/mall/service/OrderServiceTest.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("修复订单测试夹具断言").call();
+
+                // Commit A（第二层兜底）：无修复关键字、无防御代码/条件修正/测试变动，但关联带 bug 标签的 Issue #1
+                Path orderController = mirrorDir.resolve("src/main/java/com/demo/mall/controller/OrderController.java");
+                String ctrlSrc = Files.readString(orderController, StandardCharsets.UTF_8);
+                String patchedCtrl = ctrlSrc.replace(
+                        "return orderService.createOrder(userId, totalAmount, couponCode);",
+                        "Order created = orderService.createOrder(userId, totalAmount, couponCode);\n        return created;");
+                Files.writeString(orderController, patchedCtrl, StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/main/java/com/demo/mall/controller/OrderController.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("update order entry (#1)").call();
+
+                // Commit B（第三层兜底）：中文随性提交且无 Issue 编号，但修改已有业务类并新增判空与异常抛出防御代码
+                Path couponImpl = mirrorDir.resolve("src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java");
+                String couponSrc = Files.readString(couponImpl, StandardCharsets.UTF_8);
+                String patchedCouponSrc = couponSrc.replace(
+                        "Coupon coupon = couponStore.get(couponCode);",
+                        "if (couponCode == null || couponCode.isBlank()) {\n"
+                                + "            throw new BusinessException(400, \"优惠券编码不能为空\");\n"
+                                + "        }\n"
+                                + "        Coupon coupon = couponStore.get(couponCode);");
+                Files.writeString(couponImpl, patchedCouponSrc, StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("调整优惠券核销入参判断").call();
+
+                // Commit C（第三层负样本对照）：无关键字、无 Issue 引用、无防御性代码/条件修正/测试改动 -> 不应被误判为 Bugfix
+                String repoSrcAfterE1 = Files.readString(orderRepo, StandardCharsets.UTF_8);
+                String touchedRepoSrc = repoSrcAfterE1.replace(
+                        "return saved;",
+                        "int currentSize = store.size();\n        return saved;");
+                Files.writeString(orderRepo, touchedRepoSrc, StandardCharsets.UTF_8);
+                git.add().addFilepattern("src/main/java/com/demo/mall/repository/OrderRepository.java").call();
+                git.commit().setAuthor(dev).setCommitter(dev).setMessage("日常代码微调").call();
+            }
+
+            // 3. 触发重建索引并校验三层判定计数与文件级 bugfix_count
+            // 共 9 条提交：基线 3 条（1 条英文 fix）+ 新增 6 条（D 第一层中文 + A 第二层 Issue 标签 + B 第三层结构启发；E1/E2/C 均排除）
+            mockMvc.perform(post("/api/repos/" + repoId + "/reindex")
+                            .header("Authorization", "Bearer " + adminToken))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.data.repoProfile.scannedCommits").value(9))
+                    .andExpect(jsonPath("$.data.repoProfile.bugfixCommits").value(4))
+                    .andExpect(jsonPath("$.data.fixHistoryChunkCount").value(4));
+
+            Integer orderSvcBugfix = jdbcTemplate.queryForObject(
+                    "SELECT bugfix_count FROM code_file_evolution WHERE repo_id = ? AND file_path = ?",
+                    Integer.class, repoId, "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java");
+            Integer ctrlBugfix = jdbcTemplate.queryForObject(
+                    "SELECT bugfix_count FROM code_file_evolution WHERE repo_id = ? AND file_path = ?",
+                    Integer.class, repoId, "src/main/java/com/demo/mall/controller/OrderController.java");
+            Integer couponBugfix = jdbcTemplate.queryForObject(
+                    "SELECT bugfix_count FROM code_file_evolution WHERE repo_id = ? AND file_path = ?",
+                    Integer.class, repoId, "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java");
+            Integer repoBugfix = jdbcTemplate.queryForObject(
+                    "SELECT bugfix_count FROM code_file_evolution WHERE repo_id = ? AND file_path = ?",
+                    Integer.class, repoId, "src/main/java/com/demo/mall/repository/OrderRepository.java");
+            Integer orderTestBugfix = jdbcTemplate.queryForObject(
+                    "SELECT bugfix_count FROM code_file_evolution WHERE repo_id = ? AND file_path = ?",
+                    Integer.class, repoId, "src/test/java/com/demo/mall/service/OrderServiceTest.java");
+
+            assertThat(orderSvcBugfix).isEqualTo(1);
+            assertThat(ctrlBugfix).isEqualTo(1);
+            assertThat(couponBugfix).isEqualTo(1);
+            assertThat(repoBugfix).isEqualTo(0);
+            assertThat(orderTestBugfix).isEqualTo(0);
+
+            // 4. 校验经第三层兜底识别的 Commit B 同样写入 Commit-as-Memory 并可被检索召回
+            List<SimilarFixCommitResult> recalled = codeRetrievalService.searchSimilarFixCommits(
+                    repoId, "调整优惠券核销 BusinessException", 5);
+            assertThat(recalled).anySatisfy(item -> {
+                assertThat(item.commitMessage()).contains("调整优惠券核销入参判断");
+                assertThat(item.diffSummary()).contains("BusinessException");
+            });
+        } finally {
+            mockMvc.perform(delete("/api/repos/" + repoId)
+                            .header("Authorization", "Bearer " + adminToken))
+                    .andExpect(status().isOk());
+        }
     }
 
     private JsonNode findSymbolNode(JsonNode array, String className, String symbolName) {

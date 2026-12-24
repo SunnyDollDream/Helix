@@ -31,6 +31,7 @@ import com.sunnydoll.helix.util.JsonUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import tools.jackson.core.type.TypeReference;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -50,9 +51,48 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class RepoIndexServiceImpl implements RepoIndexService {
 
-    /** 识别缺陷修复类 Commit Message 的正则（涵盖常规 fix/bug/hotfix/npe/resolve/patch 等） */
-    private static final Pattern BUGFIX_COMMIT_PATTERN = Pattern.compile(
-            "(?i)\\b(fix|fixes|fixed|bug|bugfix|hotfix|npe|resolve|resolved|patch)\\b");
+    /** 第一层正向（英文）：匹配英文修复动词、缺陷名词、运行时异常标识及 HTTP 500 错误描述 */
+    private static final Pattern BUGFIX_EN_KEYWORD_PATTERN = Pattern.compile(
+            "(?i)(\\b(?:fix|fixes|fixed|fixing|bug|bugs|bugfix|hotfix|defect|npe|oom|crash|crashed|"
+                    + "resolve|resolved|patch|regression|nullpointerexception|indexoutofboundsexception|"
+                    + "illegalargumentexception|illegalstateexception)\\b"
+                    + "|\\b500\\s*(?:error|status|exception)\\b|\\b(?:http|status)\\s*500\\b)");
+    /** 第一层正向（中文）：匹配中文高频缺陷修复表达与 500 报错描述（中文字符在默认正则下为非词字符，不使用 \\b 词边界） */
+    private static final Pattern BUGFIX_ZH_KEYWORD_PATTERN = Pattern.compile(
+            "(修复|修正|解决|缺陷|故障|报错|异常|空指针|判空|越界|兜底|崩溃|闪退|死锁|死循环|内存泄漏|回滚|500\\s*(?:错误|报错|异常))");
+    /** 第一层负向降噪：显式声明非业务缺陷修复的 Conventional Commit 类型前缀 */
+    private static final Pattern LAYER1_NOISE_PREFIX_PATTERN = Pattern.compile(
+            "(?i)^(docs|doc|style|chore|ci|build|perf|refactor|test)(\\([^)]*\\))?!?:");
+    /** 第一层负向降噪：拼写纠错、代码格式化、Lint 与纯注释调整等非缺陷噪声描述 */
+    private static final Pattern LAYER1_NOISE_MESSAGE_PATTERN = Pattern.compile(
+            "(?i)(\\bfix(?:es|ed)?\\s+(?:a\\s+)?typos?\\b|\\btypos?\\b|"
+                    + "\\b(?:checkstyle|lint|linter|formatting|indentation|javadoc)\\b|"
+                    + "错别字|拼写错误|格式调整|代码格式化|补充注释|修改注释)");
+    /** 第二层：从提交信息中提取关联 Issue 编号的正则（兼容 #12、closes #12、GH-12 等格式） */
+    private static final Pattern ISSUE_REF_PATTERN = Pattern.compile("(?i)(?:#|\\bGH-)(\\d+)\\b");
+    /** 第二层：判定为缺陷类 Issue 的标准标签名集合（全小写匹配） */
+    private static final Set<String> BUG_ISSUE_LABELS = Set.of(
+            "bug", "bugs", "defect", "hotfix", "crash", "regression", "fault", "error", "npe", "exception");
+    /** 第三层：排除显式声明非缺陷修复意图的 Conventional Commit 前缀正则 */
+    private static final Pattern EXPLICIT_NON_FIX_PREFIX_PATTERN = Pattern.compile(
+            "(?i)^(feat|feature|docs|doc|style|refactor|perf|chore|build|ci|test|init)(\\([^)]*\\))?!?:");
+    /** 第三层：识别新增代码中判空、边界保护、异常捕获/抛出等典型防御性修复代码的正则 */
+    private static final Pattern DEFENSIVE_CODE_PATTERN = Pattern.compile(
+            "(==\\s*null|!=\\s*null|Objects\\.(?:isNull|nonNull|requireNonNull)|\\.(?:isEmpty|isBlank)\\s*\\(|"
+                    + "StringUtils\\.(?:hasText|isBlank|isEmpty)|\\.compareTo\\s*\\(|Math\\.(?:max|min)\\s*\\(|"
+                    + "BigDecimal\\.ZERO|\\b(?:try\\s*\\{|catch\\s*\\(|throw\\s+new\\s+\\w*(?:Exception|Error)))");
+    /** 第三层：识别 if 条件判断行的正则（用于发现布尔取反或边界运算符修正） */
+    private static final Pattern IF_CONDITION_LINE_PATTERN = Pattern.compile("\\bif\\s*\\(");
+    /** 第三层结构启发允许的最大总变更文件数 */
+    private static final int HEURISTIC_MAX_CHANGED_FILES = 5;
+    /** 第三层结构启发允许修改的最大已有主源码 Java 文件数 */
+    private static final int HEURISTIC_MAX_MODIFIED_MAIN_FILES = 3;
+    /** 第三层结构启发允许的最大新增代码行数 */
+    private static final int HEURISTIC_MAX_ADDED_LINES = 60;
+    /** 第三层结构启发允许的最大增删总行数 */
+    private static final int HEURISTIC_MAX_TOTAL_CHURN_LINES = 90;
+    /** 第三层结构启发判定为缺陷修复的最低综合得分阈值 */
+    private static final int HEURISTIC_MIN_PASS_SCORE = 2;
     /** 从 pom.xml 的 spring-boot-starter-parent 父工程块提取 Spring Boot 版本号的正则 */
     private static final Pattern SPRING_BOOT_PARENT_PATTERN = Pattern.compile(
             "<artifactId>spring-boot-starter-parent</artifactId>\\s*<version>\\s*([^<\\s]+)\\s*</version>",
@@ -80,6 +120,7 @@ public class RepoIndexServiceImpl implements RepoIndexService {
     private final CodeCallEdgeMapper codeCallEdgeMapper;
     private final CodeGitCochangeMapper codeGitCochangeMapper;
     private final CodeFileEvolutionMapper codeFileEvolutionMapper;
+    private final RepoIssueMapper repoIssueMapper;
     private final GitRepoStorage gitRepoStorage;
     private final VectorIndexStorage vectorIndexStorage;
     private final SettingsService settingsService;
@@ -476,7 +517,9 @@ public class RepoIndexServiceImpl implements RepoIndexService {
     private EvolutionIndexStats buildGitEvolutionIndex(Long repoId, Path mirrorDir, int scanLimit) {
         // JGit 扫描得到的有效非合并历史提交列表（按时间由新到旧）
         List<GitRepoStorage.CommitHistoryEntry> commits = gitRepoStorage.scanCommitHistory(
-                repoId, mirrorDir, scanLimit, BUGFIX_COMMIT_PATTERN);
+                repoId, mirrorDir, scanLimit);
+        // 当前仓库在 repo_issue 中带有缺陷类标签的 Issue 编号集合（供第二层兜底判定使用）
+        Set<Integer> bugIssueNumbers = loadBugLabeledIssueNumbers(repoId);
 
         // 文件相对路径 -> 文件演进统计累加器（总提交数、Bugfix 数与最近提交元数据）
         Map<String, FileEvolutionAccumulator> evoMap = new LinkedHashMap<>();
@@ -488,7 +531,8 @@ public class RepoIndexServiceImpl implements RepoIndexService {
         int bugfixCommits = 0;
 
         for (GitRepoStorage.CommitHistoryEntry commit : commits) {
-            boolean isBugfix = BUGFIX_COMMIT_PATTERN.matcher(commit.fullMessage()).find();
+            // 三层递进判定：第一层正则 -> 第二层关联缺陷 Issue 标签兜底 -> 第三层 Diff 结构启发兜底
+            boolean isBugfix = isBugfixCommit(commit, bugIssueNumbers);
             if (isBugfix) {
                 bugfixCommits++;
             }
@@ -599,6 +643,279 @@ public class RepoIndexServiceImpl implements RepoIndexService {
         row.setCochangeCount(cochangeCount);
         row.setConfidence(BigDecimal.valueOf(conf).setScale(4, RoundingMode.HALF_UP));
         codeGitCochangeMapper.insert(row);
+    }
+
+    /**
+     * 三层递进判定提交是否为缺陷修复提交：
+     * <ol>
+     *     <li>第一层：中英文正向关键字词库 + 负向噪声过滤（排除 {@code fix typo}、{@code docs:/style:/chore:}、纯文档/仅测试夹具及纯注释/空行提交）；</li>
+     *     <li>第二层（兜底）：提取提交关联的 Issue 编号，校验对应 {@code repo_issue} 是否带缺陷类标签；</li>
+     *     <li>第三层（兜底）：当提交信息无规范前缀且改动收敛于已有业务 Java 类时，基于 Diff 结构特征启发式打分。</li>
+     * </ol>
+     *
+     * @param commit          单条有效历史提交记录
+     * @param bugIssueNumbers 本仓库带缺陷类标签的 Issue 编号集合
+     * @return 判定为缺陷修复提交时返回 true
+     */
+    private boolean isBugfixCommit(GitRepoStorage.CommitHistoryEntry commit, Set<Integer> bugIssueNumbers) {
+        if (matchesLayer1KeywordRule(commit)) {
+            return true;
+        }
+        if (matchesBugIssueLabel(commit.fullMessage(), bugIssueNumbers)) {
+            return true;
+        }
+        return matchesDiffStructureHeuristics(commit);
+    }
+
+    /**
+     * 第一层判定：基于中英文正向缺陷词库匹配提交信息，并经过负向降噪规则过滤非业务缺陷提交。
+     *
+     * @param commit 单条有效历史提交记录
+     * @return 命中中英文正向词库且不属于噪声提交时返回 true
+     */
+    private boolean matchesLayer1KeywordRule(GitRepoStorage.CommitHistoryEntry commit) {
+        String msg = commit.fullMessage();
+        if (msg == null || msg.isBlank()) {
+            return false;
+        }
+        // 分别匹配英文词边界词库与中文短语词库
+        boolean hitKeyword = BUGFIX_EN_KEYWORD_PATTERN.matcher(msg).find()
+                || BUGFIX_ZH_KEYWORD_PATTERN.matcher(msg).find();
+        if (!hitKeyword) {
+            return false;
+        }
+        return !isLayer1NoiseCommit(commit);
+    }
+
+    /**
+     * 第一层负向降噪过滤：排除显式非业务修复前缀、拼写/格式化/注释噪声、无主源码/配置变动（如纯文档或仅测试夹具）以及纯注释/空行 Diff 提交。
+     *
+     * @param commit 单条有效历史提交记录
+     * @return 属于噪声提交应予排除时返回 true
+     */
+    private boolean isLayer1NoiseCommit(GitRepoStorage.CommitHistoryEntry commit) {
+        String trimmedMsg = commit.fullMessage().trim();
+        if (LAYER1_NOISE_PREFIX_PATTERN.matcher(trimmedMsg).find()) {
+            return true;
+        }
+        if (LAYER1_NOISE_MESSAGE_PATTERN.matcher(trimmedMsg).find()) {
+            return true;
+        }
+        // 若本次提交未触及任何非测试目录的源码或配置文件（例如仅改 README.md 或仅改 src/test 夹具），排除
+        if (!hasMainCodeOrConfigChange(commit.changedFiles())) {
+            return true;
+        }
+        // 对于已生成完整 Diff 统计的小范围提交，若增删行全部为空行或注释（有效代码变更行数为 0），排除
+        return commit.diffStats() != null
+                && commit.unifiedDiffSummary() != null
+                && commit.diffStats().effectiveCodeLines() == 0;
+    }
+
+    /**
+     * 判断提交的变更文件列表中是否包含至少一个非测试目录（非 {@code src/test}）的业务源码或核心配置文件。
+     *
+     * @param changedFiles 本次提交涉及的规范化文件路径列表
+     * @return 包含至少一个主源码/配置文件时返回 true
+     */
+    private boolean hasMainCodeOrConfigChange(List<String> changedFiles) {
+        if (changedFiles == null || changedFiles.isEmpty()) {
+            return false;
+        }
+        for (String path : changedFiles) {
+            if (!isTestFile(path) && isTrackedCochangeFile(path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 预加载指定仓库在 {@code repo_issue} 表中带有缺陷类标签的 Issue 编号集合，避免扫描每条提交时重复查库。
+     *
+     * @param repoId 仓库 ID
+     * @return 带缺陷标签的 Issue 编号去重集合
+     */
+    private Set<Integer> loadBugLabeledIssueNumbers(Long repoId) {
+        // 本仓库已同步缓存的全部 Issue 列表
+        List<RepoIssue> issues = repoIssueMapper.selectList(
+                new LambdaQueryWrapper<RepoIssue>().eq(RepoIssue::getRepoId, repoId));
+        if (issues.isEmpty()) {
+            return Set.of();
+        }
+        // 命中缺陷标签条件的 Issue 编号集合
+        Set<Integer> bugIssueNumbers = new HashSet<>();
+        for (RepoIssue issue : issues) {
+            if (issue.getIssueNumber() == null || issue.getLabelsJson() == null || issue.getLabelsJson().isBlank()) {
+                continue;
+            }
+            try {
+                // 解析 Issue 标签 JSON 数组
+                List<String> labels = JsonUtils.fromJson(issue.getLabelsJson(), new TypeReference<>() {
+                });
+                if (hasBugLabel(labels)) {
+                    bugIssueNumbers.add(issue.getIssueNumber());
+                }
+            } catch (Exception ignored) {
+                // 忽略格式异常的标签 JSON，继续处理其余 Issue
+            }
+        }
+        return bugIssueNumbers;
+    }
+
+    /**
+     * 判断 Issue 标签列表是否包含常见缺陷类标签（兼容英文标准标签及中英文关键字子串）。
+     *
+     * @param labels Issue 标签名称列表
+     * @return 若包含任一缺陷类标签返回 true
+     */
+    private boolean hasBugLabel(List<String> labels) {
+        if (labels == null || labels.isEmpty()) {
+            return false;
+        }
+        for (String raw : labels) {
+            if (raw == null || raw.isBlank()) {
+                continue;
+            }
+            String lower = raw.trim().toLowerCase(Locale.ROOT);
+            if (BUG_ISSUE_LABELS.contains(lower)
+                    || lower.contains("bug")
+                    || lower.contains("defect")
+                    || lower.contains("缺陷")
+                    || lower.contains("故障")
+                    || lower.contains("报错")
+                    || lower.contains("异常")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 第二层兜底：从提交信息中提取 {@code #12} / {@code GH-12} 等 Issue 引用号，命中带缺陷标签的 Issue 时判定为修复提交。
+     *
+     * @param fullMessage     完整提交说明
+     * @param bugIssueNumbers 本仓库带缺陷标签的 Issue 编号集合
+     * @return 若关联了任一缺陷类 Issue 返回 true
+     */
+    private boolean matchesBugIssueLabel(String fullMessage, Set<Integer> bugIssueNumbers) {
+        if (bugIssueNumbers.isEmpty() || fullMessage == null || fullMessage.isBlank()) {
+            return false;
+        }
+        Matcher matcher = ISSUE_REF_PATTERN.matcher(fullMessage);
+        while (matcher.find()) {
+            try {
+                int issueNum = Integer.parseInt(matcher.group(1));
+                if (bugIssueNumbers.contains(issueNum)) {
+                    return true;
+                }
+            } catch (NumberFormatException ignored) {
+                // 忽略超长数字串
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 第三层兜底：基于 Diff 结构统计特征与代码片段模式执行确定性启发式判定（不依赖提交信息关键字）。
+     * <p>排除初始根提交、显式声明非修复前缀（如 {@code feat:}、{@code refactor:}）及新增整类文件的新功能提交，
+     * 对收敛在已有主源码 Java 文件中的小改动综合防御代码、条件修正、伴随回归测试与微创替换信号打分。</p>
+     *
+     * @param commit 单条有效提交记录
+     * @return 结构启发式综合得分达到阈值（{@value #HEURISTIC_MIN_PASS_SCORE}）时返回 true
+     */
+    private boolean matchesDiffStructureHeuristics(GitRepoStorage.CommitHistoryEntry commit) {
+        GitRepoStorage.CommitDiffStats stats = commit.diffStats();
+        if (stats == null || stats.parentCount() != 1) {
+            return false;
+        }
+        String diff = commit.unifiedDiffSummary();
+        if (diff == null || diff.isBlank()) {
+            return false;
+        }
+        // 尊重显式声明的非修复 Conventional Commit 前缀（如 feat:/docs:/refactor:/chore:），避免误判
+        if (EXPLICIT_NON_FIX_PREFIX_PATTERN.matcher(commit.fullMessage().trim()).find()) {
+            return false;
+        }
+        // 改动必须收敛：总文件数 <= 5、仅修改已有主源码 Java 类（1~3 个）且不新增主源码类、增删行数紧凑
+        int fileCount = commit.changedFiles().size();
+        if (fileCount < 1 || fileCount > HEURISTIC_MAX_CHANGED_FILES) {
+            return false;
+        }
+        if (stats.addedMainJavaFiles() > 0
+                || stats.modifiedMainJavaFiles() < 1
+                || stats.modifiedMainJavaFiles() > HEURISTIC_MAX_MODIFIED_MAIN_FILES) {
+            return false;
+        }
+        if (stats.addedLines() < 1
+                || stats.effectiveCodeLines() < 1
+                || stats.addedLines() > HEURISTIC_MAX_ADDED_LINES
+                || (stats.addedLines() + stats.deletedLines()) > HEURISTIC_MAX_TOTAL_CHURN_LINES) {
+            return false;
+        }
+
+        // 结构启发式累计得分（达到 HEURISTIC_MIN_PASS_SCORE 判定为缺陷修复）
+        int score = 0;
+        // 信号 1（+2 分）：新增防御性代码（判空/边界/异常）或改写了已有 if 条件表达式
+        if (hasDefensiveOrConditionFixInDiff(diff)) {
+            score += 2;
+        }
+        // 信号 2（+2 分）：在修改已有主源码的同时伴随新增或修改测试目录 Java 文件（典型修 bug + 补单测）
+        if (stats.touchedTestJavaFiles() >= 1) {
+            score += 2;
+        }
+        // 信号 3（+1 分）：单文件极小范围行级微创替换（1~15 行增删），作为辅助收敛加分
+        if (stats.modifiedMainJavaFiles() == 1
+                && stats.addedLines() <= 15
+                && stats.deletedLines() >= 1
+                && stats.deletedLines() <= 15) {
+            score += 1;
+        }
+        return score >= HEURISTIC_MIN_PASS_SCORE;
+    }
+
+    /**
+     * 检查精简 Unified Diff 的有效新增/删除代码行中是否包含判空/边界/异常防御代码或 {@code if} 条件表达式修正。
+     *
+     * @param unifiedDiff 精简 Unified Diff 文本
+     * @return 命中防御性代码或条件表达式修正特征时返回 true
+     */
+    private boolean hasDefensiveOrConditionFixInDiff(String unifiedDiff) {
+        // 标记 Diff 中是否同时存在被删除与被新增的 if 条件行（典型布尔取反或边界运算符修改）
+        boolean hasRemovedIf = false;
+        boolean hasAddedIf = false;
+        for (String line : unifiedDiff.split("\\R")) {
+            if (line.startsWith("+") && !line.startsWith("+++")) {
+                String code = line.substring(1).trim();
+                if (isPureCommentLine(code)) {
+                    continue;
+                }
+                if (DEFENSIVE_CODE_PATTERN.matcher(code).find()) {
+                    return true;
+                }
+                if (IF_CONDITION_LINE_PATTERN.matcher(code).find()) {
+                    hasAddedIf = true;
+                }
+            } else if (line.startsWith("-") && !line.startsWith("---")) {
+                String code = line.substring(1).trim();
+                if (!isPureCommentLine(code) && IF_CONDITION_LINE_PATTERN.matcher(code).find()) {
+                    hasRemovedIf = true;
+                }
+            }
+        }
+        return hasRemovedIf && hasAddedIf;
+    }
+
+    /**
+     * 判断去除首尾空白后的代码行是否为空行或纯注释行，避免注释文本干扰防御性代码启发式判断。
+     *
+     * @param trimmedCode 去除首尾空白后的单行代码文本
+     * @return 若为空行或纯注释行返回 true
+     */
+    private boolean isPureCommentLine(String trimmedCode) {
+        return trimmedCode.isEmpty()
+                || trimmedCode.startsWith("//")
+                || trimmedCode.startsWith("/*")
+                || trimmedCode.startsWith("*");
     }
 
     /**

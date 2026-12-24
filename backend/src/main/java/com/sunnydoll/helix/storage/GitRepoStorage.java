@@ -129,6 +129,35 @@ public class GitRepoStorage {
     }
 
     /**
+     * 单次提交的 Diff 结构统计特征（供上层在不依赖提交信息规范时做缺陷修复结构启发式判定与注释降噪过滤）。
+     *
+     * @param parentCount           父提交数量（0 表示初始根提交，1 表示常规单亲提交）
+     * @param modifiedMainJavaFiles 修改（MODIFY）已有主源码（非 src/test）Java 文件的数量
+     * @param addedMainJavaFiles    新增（ADD）主源码（非 src/test）Java 文件的数量
+     * @param touchedTestJavaFiles  新增或修改测试目录（src/test）Java 文件的数量
+     * @param addedLines            Unified Diff 中新增总行数（不含 +++ 头）
+     * @param deletedLines          Unified Diff 中删除总行数（不含 --- 头）
+     * @param effectiveCodeLines    Unified Diff 中排除空行与纯注释行后的有效代码变更总行数
+     */
+    public record CommitDiffStats(
+            /** 父提交数量（0 表示初始根提交，1 表示常规单亲提交） */
+            int parentCount,
+            /** 修改（MODIFY）已有主源码（非 src/test）Java 文件的数量 */
+            int modifiedMainJavaFiles,
+            /** 新增（ADD）主源码（非 src/test）Java 文件的数量 */
+            int addedMainJavaFiles,
+            /** 新增或修改测试目录（src/test）Java 文件的数量 */
+            int touchedTestJavaFiles,
+            /** Unified Diff 中新增总行数（不含 +++ 头） */
+            int addedLines,
+            /** Unified Diff 中删除总行数（不含 --- 头） */
+            int deletedLines,
+            /** Unified Diff 中排除空行与纯注释行后的有效代码变更总行数 */
+            int effectiveCodeLines
+    ) {
+    }
+
+    /**
      * JGit 历史扫描提取的单条有效非合并提交记录。
      *
      * @param commitHash         提交完整 SHA-1 哈希
@@ -137,7 +166,8 @@ public class GitRepoStorage {
      * @param shortMessage       首行简短提交信息
      * @param fullMessage        完整提交说明
      * @param changedFiles       本次提交涉及的规范化变更文件路径列表
-     * @param unifiedDiffSummary 命中缺陷修复规则且文件数不超限时的精简 Unified Diff（否则为 null）
+     * @param unifiedDiffSummary 文件数不超限时的精简 Unified Diff（超限时为 null）
+     * @param diffStats          本次提交的 Diff 结构统计特征
      */
     public record CommitHistoryEntry(
             /** 提交完整 SHA-1 哈希 */
@@ -152,8 +182,10 @@ public class GitRepoStorage {
             String fullMessage,
             /** 本次提交涉及的规范化变更文件路径列表 */
             List<String> changedFiles,
-            /** 命中缺陷修复规则时的精简 Unified Diff（否则为 null） */
-            String unifiedDiffSummary
+            /** 文件数不超限时的精简 Unified Diff（超限时为 null） */
+            String unifiedDiffSummary,
+            /** 本次提交的 Diff 结构统计特征 */
+            CommitDiffStats diffStats
     ) {
     }
 
@@ -407,16 +439,16 @@ public class GitRepoStorage {
     }
 
     /**
-     * 读锁保护：通过 JGit {@link RevWalk} 扫描最近 N 次提交历史，自动过滤合并提交与超大规模格式化提交，并为缺陷修复提交提取精简 Unified Diff。
+     * 读锁保护：通过 JGit {@link RevWalk} 扫描最近 N 次提交历史，自动过滤合并提交与超大规模格式化提交，
+     * 并在单次 Diff 扫描中同步采集变更文件列表、结构统计特征及小范围提交的精简 Unified Diff。
      *
-     * @param repoId        仓库 ID
-     * @param mirrorDir     本地镜像目录路径
-     * @param maxCommits    最大扫描提交数
-     * @param bugfixPattern 用于识别缺陷修复提交信息的正则表达式
+     * @param repoId     仓库 ID
+     * @param mirrorDir  本地镜像目录路径
+     * @param maxCommits 最大扫描提交数
      * @return 按时间由新到旧排列的有效提交历史列表
      */
     @RepoLock(LockType.READ)
-    public List<CommitHistoryEntry> scanCommitHistory(Long repoId, Path mirrorDir, int maxCommits, Pattern bugfixPattern) {
+    public List<CommitHistoryEntry> scanCommitHistory(Long repoId, Path mirrorDir, int maxCommits) {
         int safeLimit = Math.max(maxCommits, 1);
         try (Git git = Git.open(mirrorDir.toFile())) {
             org.eclipse.jgit.lib.Repository repository = git.getRepository();
@@ -440,9 +472,9 @@ public class GitRepoStorage {
                     if (commit.getParentCount() > 1) {
                         continue;
                     }
-                    List<String> changedFiles = extractChangedFiles(repository, reader, commit);
+                    CommitDiffAnalysis analysis = analyzeCommitDiff(repository, reader, commit);
                     // 跳过空提交及一次性改动超过 30 个文件的大规模格式化/迁移提交
-                    if (changedFiles.isEmpty() || changedFiles.size() > MAX_BULK_COMMIT_FILES) {
+                    if (analysis.changedFiles().isEmpty() || analysis.changedFiles().size() > MAX_BULK_COMMIT_FILES) {
                         continue;
                     }
                     String fullMsg = commit.getFullMessage() != null ? commit.getFullMessage().trim() : "";
@@ -452,14 +484,15 @@ public class GitRepoStorage {
                     LocalDateTime committedAt = Instant.ofEpochSecond(commit.getCommitTime())
                             .atZone(ZoneId.systemDefault())
                             .toLocalDateTime();
-                    String diffSummary = null;
-                    if (bugfixPattern != null
-                            && bugfixPattern.matcher(fullMsg).find()
-                            && changedFiles.size() <= MAX_BUGFIX_DIFF_FILES) {
-                        diffSummary = formatCommitDiff(repository, reader, commit);
-                    }
                     entries.add(new CommitHistoryEntry(
-                            commit.getName(), author, committedAt, shortMsg, fullMsg, changedFiles, diffSummary));
+                            commit.getName(),
+                            author,
+                            committedAt,
+                            shortMsg,
+                            fullMsg,
+                            analysis.changedFiles(),
+                            analysis.unifiedDiffSummary(),
+                            analysis.diffStats()));
                 }
             }
             return entries;
@@ -816,27 +849,36 @@ public class GitRepoStorage {
     }
 
     /**
-     * 提取单个非合并提交相对其父提交（或根提交空树）的变更文件列表，过滤忽略目录与 {@code /dev/null}。
+     * 单次扫描提交与父树（或根提交空树）的 Diff：提取变更文件、主/测源码文件变动统计，并对 {@code <= 6} 文件的小范围提交格式化精简 Unified Diff 与增删行数。
      *
      * @param repository JGit 仓库实例
      * @param reader     对象读取器
      * @param commit     目标提交
-     * @return 去重有序的变更文件相对路径列表
-     * @throws IOException 树对比读取异常
+     * @return 单次提交 Diff 解析结果
+     * @throws IOException 树对比或 Diff 格式化异常
      */
-    private List<String> extractChangedFiles(org.eclipse.jgit.lib.Repository repository,
-                                             ObjectReader reader,
-                                             RevCommit commit) throws IOException {
+    private CommitDiffAnalysis analyzeCommitDiff(org.eclipse.jgit.lib.Repository repository,
+                                                 ObjectReader reader,
+                                                 RevCommit commit) throws IOException {
         AbstractTreeIterator oldTree = buildParentTreeIterator(reader, commit);
         CanonicalTreeParser newTree = new CanonicalTreeParser();
         newTree.reset(reader, commit.getTree().getId());
 
         // 本次提交涉及的去重有序变更文件相对路径集合
         Set<String> files = new LinkedHashSet<>();
-        try (DiffFormatter formatter = new DiffFormatter(DisabledOutputStream.INSTANCE)) {
-            formatter.setRepository(repository);
-            formatter.setDetectRenames(true);
-            for (DiffEntry entry : formatter.scan(oldTree, newTree)) {
+        // 修改已有主源码 Java 文件数
+        int modifiedMainJavaFiles = 0;
+        // 新增主源码 Java 文件数
+        int addedMainJavaFiles = 0;
+        // 新增或修改测试目录 Java 文件数
+        int touchedTestJavaFiles = 0;
+        // 保留的有效 DiffEntry 列表，供小范围提交直接复用格式化 Unified Diff（避免二次扫树）
+        List<DiffEntry> validEntries = new ArrayList<>();
+
+        try (DiffFormatter scanner = new DiffFormatter(DisabledOutputStream.INSTANCE)) {
+            scanner.setRepository(repository);
+            scanner.setDetectRenames(true);
+            for (DiffEntry entry : scanner.scan(oldTree, newTree)) {
                 String path = entry.getChangeType() == DiffEntry.ChangeType.DELETE
                         ? entry.getOldPath()
                         : entry.getNewPath();
@@ -844,42 +886,113 @@ public class GitRepoStorage {
                     continue;
                 }
                 String normalized = path.replace('\\', '/');
-                if (!isIgnoredRelPath(normalized)) {
-                    files.add(normalized);
+                if (isIgnoredRelPath(normalized)) {
+                    continue;
+                }
+                files.add(normalized);
+                validEntries.add(entry);
+                if (normalized.endsWith(".java")) {
+                    boolean testJava = isTestJavaPath(normalized);
+                    if (testJava) {
+                        if (entry.getChangeType() == DiffEntry.ChangeType.ADD
+                                || entry.getChangeType() == DiffEntry.ChangeType.MODIFY) {
+                            touchedTestJavaFiles++;
+                        }
+                    } else if (entry.getChangeType() == DiffEntry.ChangeType.MODIFY) {
+                        modifiedMainJavaFiles++;
+                    } else if (entry.getChangeType() == DiffEntry.ChangeType.ADD) {
+                        addedMainJavaFiles++;
+                    }
                 }
             }
         }
-        return new ArrayList<>(files);
+
+        // 仅对文件数 <= MAX_BUGFIX_DIFF_FILES 的小范围提交生成 Unified Diff 并统计精确增删行数
+        String diffSummary = null;
+        // 新增总行数（不含 +++ 头）
+        int addedLines = 0;
+        // 删除总行数（不含 --- 头）
+        int deletedLines = 0;
+        // 排除空行与纯注释行后的有效代码变更总行数（基于未截断完整 Diff 计算，用于注释降噪）
+        int effectiveCodeLines = 0;
+        if (!files.isEmpty() && files.size() <= MAX_BUGFIX_DIFF_FILES) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (DiffFormatter formatter = new DiffFormatter(out)) {
+                formatter.setRepository(repository);
+                formatter.setContext(2);
+                formatter.format(validEntries);
+            }
+            String fullDiff = out.toString(StandardCharsets.UTF_8);
+            for (String line : fullDiff.split("\\R")) {
+                if (line.startsWith("+") && !line.startsWith("+++")) {
+                    addedLines++;
+                    if (!isCommentOrBlankDiffLine(line.substring(1).trim())) {
+                        effectiveCodeLines++;
+                    }
+                } else if (line.startsWith("-") && !line.startsWith("---")) {
+                    deletedLines++;
+                    if (!isCommentOrBlankDiffLine(line.substring(1).trim())) {
+                        effectiveCodeLines++;
+                    }
+                }
+            }
+            diffSummary = fullDiff.length() > MAX_BUGFIX_DIFF_CHARS
+                    ? fullDiff.substring(0, MAX_BUGFIX_DIFF_CHARS) + "\n... [truncated]"
+                    : fullDiff;
+        }
+
+        CommitDiffStats stats = new CommitDiffStats(
+                commit.getParentCount(),
+                modifiedMainJavaFiles,
+                addedMainJavaFiles,
+                touchedTestJavaFiles,
+                addedLines,
+                deletedLines,
+                effectiveCodeLines
+        );
+        return new CommitDiffAnalysis(new ArrayList<>(files), diffSummary, stats);
     }
 
     /**
-     * 为缺陷修复提交生成精简版 Unified Diff 文本（上下文 2 行，超长按 {@value #MAX_BUGFIX_DIFF_CHARS} 字符截断）。
+     * 判断去除 Diff 增删前缀及首尾空白后的代码行是否为空行或纯注释行。
      *
-     * @param repository JGit 仓库实例
-     * @param reader     对象读取器
-     * @param commit     缺陷修复提交
-     * @return 精简后的 Unified Diff 字符串
-     * @throws IOException Diff 生成异常
+     * @param trimmed 去除前导 {@code +}/{@code -} 及首尾空白后的行文本
+     * @return 若为空行或纯注释行返回 true
      */
-    private String formatCommitDiff(org.eclipse.jgit.lib.Repository repository,
-                                    ObjectReader reader,
-                                    RevCommit commit) throws IOException {
-        AbstractTreeIterator oldTree = buildParentTreeIterator(reader, commit);
-        CanonicalTreeParser newTree = new CanonicalTreeParser();
-        newTree.reset(reader, commit.getTree().getId());
+    private boolean isCommentOrBlankDiffLine(String trimmed) {
+        return trimmed.isEmpty()
+                || trimmed.startsWith("//")
+                || trimmed.startsWith("/*")
+                || trimmed.startsWith("*")
+                || trimmed.startsWith("*/");
+    }
 
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (DiffFormatter formatter = new DiffFormatter(out)) {
-            formatter.setRepository(repository);
-            formatter.setContext(2);
-            List<DiffEntry> entries = formatter.scan(oldTree, newTree);
-            formatter.format(entries);
-        }
-        String diff = out.toString(StandardCharsets.UTF_8);
-        if (diff.length() > MAX_BUGFIX_DIFF_CHARS) {
-            return diff.substring(0, MAX_BUGFIX_DIFF_CHARS) + "\n... [truncated]";
-        }
-        return diff;
+    /**
+     * 判断规范化后的相对路径是否指向测试源码目录（{@code src/test}）下的 Java 文件。
+     *
+     * @param normalizedPath 统一正斜杠的相对路径
+     * @return 若为测试 Java 文件返回 true
+     */
+    private boolean isTestJavaPath(String normalizedPath) {
+        return normalizedPath.endsWith(".java")
+                && (normalizedPath.startsWith("src/test/") || normalizedPath.contains("/src/test/"));
+    }
+
+    /**
+     * 单次提交 Diff 解析内部汇总结构（用于减少方法返回参数个数）。
+     *
+     * @param changedFiles       本次提交涉及的去重有序变更文件列表
+     * @param unifiedDiffSummary 小范围提交的精简 Unified Diff（超限时为 null）
+     * @param diffStats          本次提交的结构统计特征
+     */
+    private record CommitDiffAnalysis(
+            /** 本次提交涉及的去重有序变更文件列表 */
+            List<String> changedFiles,
+            /** 小范围提交的精简 Unified Diff（超限时为 null） */
+            String unifiedDiffSummary,
+            /** 本次提交的结构统计特征 */
+            CommitDiffStats diffStats
+    ) {
     }
 
     /**
