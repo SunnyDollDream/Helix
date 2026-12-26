@@ -1,5 +1,6 @@
 package com.sunnydoll.helix.service;
 
+import com.sunnydoll.helix.pojo.domain.contract.AgentExecutionContext;
 import com.sunnydoll.helix.pojo.domain.contract.RetrievalChannels;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.index.*;
@@ -12,15 +13,31 @@ import java.util.List;
 public interface CodeRetrievalService {
 
     /**
-     * 执行四维 RRF（Reciprocal Rank Fusion）混合检索，支持按 {@link RetrievalChannels} 灵活开关任一通道。
+     * 执行四维多查询 RRF（Reciprocal Rank Fusion）混合检索，支持按 {@link RetrievalChannels} 灵活开关任一通道与前置改写。
      *
      * @param repoId   仓库 ID
      * @param query    缺陷描述、符号名或自然语言问句
      * @param topK     返回结果上限（自动裁剪至 1~20）
-     * @param channels 四路通道开关配置
+     * @param channels 四路通道与改写开关配置
      * @return 按 RRF 综合得分降序排列的候选代码列表
      */
     List<HybridSearchHitResult> hybridSearch(Long repoId, String query, int topK, RetrievalChannels channels);
+
+    /**
+     * 带任务执行上下文的四维多查询 RRF 混合检索（使 Code-HyDE 查询改写的 Token 消耗可归因至当前任务与发起人）。
+     *
+     * @param repoId      仓库 ID
+     * @param query       缺陷描述、符号名或自然语言问句
+     * @param topK        返回结果上限（自动裁剪至 1~20）
+     * @param channels    四路通道与改写开关配置
+     * @param execContext 可选任务执行上下文（独立检索时传 null）
+     * @return 按 RRF 综合得分降序排列的候选代码列表
+     */
+    List<HybridSearchHitResult> hybridSearch(Long repoId,
+                                             String query,
+                                             int topK,
+                                             RetrievalChannels channels,
+                                             AgentExecutionContext execContext);
 
     /**
      * REST 接口包装：以默认全通道模式执行四维 RRF 混合检索。

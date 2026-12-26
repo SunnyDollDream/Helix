@@ -3,12 +3,15 @@ package com.sunnydoll.helix.service.impl;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.sunnydoll.helix.exception.HelixBaseException;
 import com.sunnydoll.helix.mapper.*;
+import com.sunnydoll.helix.pojo.domain.contract.AgentExecutionContext;
+import com.sunnydoll.helix.pojo.domain.contract.QueryRewriteResult;
 import com.sunnydoll.helix.pojo.domain.contract.RetrievalChannels;
 import com.sunnydoll.helix.pojo.domain.po.*;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.index.*;
 import com.sunnydoll.helix.pojo.model.resultEnum.ResultEnum;
 import com.sunnydoll.helix.service.CodeRetrievalService;
+import com.sunnydoll.helix.service.QueryRewriteService;
 import com.sunnydoll.helix.storage.GitRepoStorage;
 import com.sunnydoll.helix.storage.VectorIndexStorage;
 import lombok.RequiredArgsConstructor;
@@ -48,6 +51,10 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
     private static final String CHANNEL_R3 = "R3_CALL_GRAPH";
     /** R4 通道标签：Git 历史共变与缺陷热点演进 */
     private static final String CHANNEL_R4 = "R4_GIT_COCHANGE";
+    /** 前置增强标签：仓库自学习关键词映射词表命中注入 */
+    private static final String CHANNEL_GLOSSARY = "GLOSSARY_INJECTED";
+    /** 前置增强标签：快模型 Code-HyDE 多查询改写生效 */
+    private static final String CHANNEL_HYDE_REWRITE = "CODE_HYDE_REWRITE";
     /** 单条混合检索结果代码预览片段最大字符数 */
     private static final int SNIPPET_MAX_CHARS = 500;
 
@@ -58,18 +65,38 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
     private final CodeFileEvolutionMapper codeFileEvolutionMapper;
     private final GitRepoStorage gitRepoStorage;
     private final VectorIndexStorage vectorIndexStorage;
+    private final QueryRewriteService queryRewriteService;
 
     /**
-     * 四维 RRF 融合检索核心实现：按开关配置执行 R1/R2/R3/R4 召回并以 {@code w_i / (60 + rank_i)} 累加排序。
+     * 四维多查询 RRF 融合检索入口（无任务上下文重载）。
      *
      * @param repoId   仓库 ID
      * @param query    检索问句或关键词
      * @param topK     返回数量上限（裁剪至 1~20）
-     * @param channels 四路通道开关（为 null 时默认全开）
+     * @param channels 四路通道与改写开关（为 null 时默认全开）
      * @return 按融合得分降序排列的候选命中列表
      */
     @Override
     public List<HybridSearchHitResult> hybridSearch(Long repoId, String query, int topK, RetrievalChannels channels) {
+        return hybridSearch(repoId, query, topK, channels, null);
+    }
+
+    /**
+     * 四维多查询 RRF 融合检索核心实现：先执行仓库词表确定性注入与 Code-HyDE 查询改写，再按开关执行 R1/R2/R3/R4 召回并融合排序。
+     *
+     * @param repoId      仓库 ID
+     * @param query       检索问句或关键词
+     * @param topK        返回数量上限（裁剪至 1~20）
+     * @param channels    四路通道与改写开关（为 null 时默认全开）
+     * @param execContext 可选任务执行上下文（用于查询改写 Token 记账）
+     * @return 按融合得分降序排列的候选命中列表
+     */
+    @Override
+    public List<HybridSearchHitResult> hybridSearch(Long repoId,
+                                                    String query,
+                                                    int topK,
+                                                    RetrievalChannels channels,
+                                                    AgentExecutionContext execContext) {
         CodeRepository repo = requireRepo(repoId);
         if (query == null || query.isBlank()) {
             return List.of();
@@ -77,6 +104,9 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
         int safeTopK = Math.min(Math.max(topK, 1), 20);
         RetrievalChannels cfg = channels != null ? channels : RetrievalChannels.allEnabled();
         Path mirrorDir = Path.of(repo.getLocalBasePath());
+
+        // 前置增强：确定性仓库词表匹配 + 可选快模型 Code-HyDE 查询改写（离线/关闭时自动降级保留原句与词表词）
+        QueryRewriteResult rewrite = queryRewriteService.rewrite(repoId, query, cfg, execContext);
 
         // 本仓库全部非 FIELD 符号节点列表（方法与类型），用于多通道候选归一化
         List<CodeSymbolNode> allSymbols = codeSymbolNodeMapper.selectList(new LambdaQueryWrapper<CodeSymbolNode>()
@@ -88,26 +118,38 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
         // 文件相对路径 -> 该文件内包含的 AST 符号列表
         Map<String, List<CodeSymbolNode>> symbolsByFile = allSymbols.stream()
                 .collect(Collectors.groupingBy(CodeSymbolNode::getFilePath));
-        // 查询问句分词（含驼峰拆分）后的小写去重检索词列表
-        List<String> tokens = tokenizeQuery(query);
+        // 合并原始查询分词与候选代码标识符（含词表命中词）后的小写去重检索词列表
+        List<String> tokens = mergeTokensWithIdentifiers(tokenizeQuery(query), rewrite.candidateIdentifiers());
+        // 词表确定性命中标识符小写集合（用于在 R1 中对已验证领域标识符给予优先加分）
+        Set<String> glossaryLowerIds = rewrite.matchedGlossaryIdentifiers().stream()
+                .map(id -> id.toLowerCase(Locale.ROOT))
+                .collect(Collectors.toSet());
 
         // 符号主键 ID -> RRF 融合得分与命中通道累加器
         Map<Long, RrfCandidate> fusedMap = new LinkedHashMap<>();
         // R1 通道（符号与关键词）按相关性排序的符号 ID 列表
         List<Long> r1Ids = List.of();
-        // R2 通道（语义向量）按相似度排序的符号 ID 列表
+        // R2 通道（多查询与 Code-HyDE 语义向量）按融合相似度排序的符号 ID 列表
         List<Long> r2Ids = List.of();
 
-        // R1：AST 符号名/路径匹配 + 镜像源码关键字全文匹配
+        // R1：AST 符号名/路径匹配 + 候选标识符加权 + 镜像源码关键字全文匹配
         if (cfg.enableSymbolKeyword()) {
-            r1Ids = recallSymbolAndKeyword(repoId, mirrorDir, allSymbols, symbolsByFile, tokens, 25);
+            r1Ids = recallSymbolAndKeyword(repoId, mirrorDir, allSymbols, symbolsByFile, tokens, glossaryLowerIds, 25);
             accumulateRrf(fusedMap, r1Ids, symbolById, W1_SYMBOL_KEYWORD, CHANNEL_R1);
         }
 
-        // R2：Qdrant code_chunks 语义向量召回（严格按 repoId 过滤）
+        // R2：Qdrant code_chunks 多查询向量召回（原句保底 + 代码语义描述 + Code-HyDE 假想代码片段 + 缺陷模式假设）
         if (cfg.enableVectorSemantic()) {
-            r2Ids = recallVectorSemantic(repoId, query, allSymbols, symbolById, 20);
+            r2Ids = recallVectorMultiQuery(repoId, rewrite, allSymbols, symbolById, 20);
             accumulateRrf(fusedMap, r2Ids, symbolById, W2_VECTOR, CHANNEL_R2);
+        }
+
+        // 标注生效的前置增强通道标签，方便工作台与评测报告可观测回溯
+        if (!glossaryLowerIds.isEmpty()) {
+            fusedMap.values().forEach(c -> c.channels.add(CHANNEL_GLOSSARY));
+        }
+        if (rewrite.rewriteApplied()) {
+            fusedMap.values().forEach(c -> c.channels.add(CHANNEL_HYDE_REWRITE));
         }
 
         // R1 与 R2 交替提取的 Top-5 核心种子符号 ID，用于驱动 R3 调用图与 R4 共变图扩展
@@ -404,14 +446,15 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
     }
 
     /**
-     * R1 通道：综合 AST 符号名称/类/路径/Javadoc 匹配分与镜像源码行级关键字匹配分，产出 Top-N 符号 ID 排序列表。
+     * R1 通道：综合 AST 符号名称/类/路径/Javadoc 匹配分、词表确认标识符加分与镜像源码行级关键字匹配分，产出 Top-N 符号 ID 排序列表。
      *
-     * @param repoId        仓库 ID
-     * @param mirrorDir     本地镜像目录
-     * @param allSymbols    本仓库全部非 FIELD 符号列表
-     * @param symbolsByFile 按文件路径分组的符号映射
-     * @param tokens        分词后的小写检索词列表
-     * @param limit         通道召回上限
+     * @param repoId           仓库 ID
+     * @param mirrorDir        本地镜像目录
+     * @param allSymbols       本仓库全部非 FIELD 符号列表
+     * @param symbolsByFile    按文件路径分组的符号映射
+     * @param tokens           融合原句与候选标识符后的小写检索词列表
+     * @param glossaryLowerIds 词表确定性命中的小写候选标识符集合
+     * @param limit            通道召回上限
      * @return 按得分降序排列的符号 ID 列表
      */
     private List<Long> recallSymbolAndKeyword(Long repoId,
@@ -419,6 +462,7 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
                                               List<CodeSymbolNode> allSymbols,
                                               Map<String, List<CodeSymbolNode>> symbolsByFile,
                                               List<String> tokens,
+                                              Set<String> glossaryLowerIds,
                                               int limit) {
         if (tokens.isEmpty()) {
             return List.of();
@@ -434,13 +478,15 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
             String docLower = sym.getJavadocSummary() != null ? sym.getJavadocSummary().toLowerCase(Locale.ROOT) : "";
 
             for (String token : tokens) {
+                // 经仓库术语词表确认注入的候选标识符获得适度加成，使业务黑话快速对齐真实代码符号
+                double boost = glossaryLowerIds.contains(token) ? 1.35 : 1.0;
                 if (symLower.equals(token) || clsLower.equals(token)) {
-                    score += 10.0;
+                    score += 10.0 * boost;
                 } else if (symLower.contains(token) || clsLower.contains(token)) {
-                    score += 5.0;
+                    score += 5.0 * boost;
                 }
                 if (sigLower.contains(token) || pathLower.contains(token)) {
-                    score += 2.0;
+                    score += 2.0 * boost;
                 }
                 if (!docLower.isEmpty() && docLower.contains(token)) {
                     score += 2.0;
@@ -475,6 +521,102 @@ public class CodeRetrievalServiceImpl implements CodeRetrievalService {
                 .limit(limit)
                 .map(Map.Entry::getKey)
                 .toList();
+    }
+
+    /**
+     * R2 多查询通道：融合原始查询（保底基准）、代码语义改写、Code-HyDE 假想 Java 代码片段及 2~3 条缺陷模式假设，
+     * 通过内部 RRF 归并得到综合语义召回符号列表。
+     *
+     * @param repoId     仓库 ID
+     * @param rewrite    查询改写与词表匹配结果
+     * @param allSymbols 本仓库全部非 FIELD 符号列表
+     * @param symbolById 符号主键索引
+     * @param topK       每路向量召回与最终归并上限
+     * @return 按多查询语义 RRF 降序排列的符号 ID 列表
+     */
+    private List<Long> recallVectorMultiQuery(Long repoId,
+                                              QueryRewriteResult rewrite,
+                                              List<CodeSymbolNode> allSymbols,
+                                              Map<Long, CodeSymbolNode> symbolById,
+                                              int topK) {
+        // 构造 R2 多查询子集合（权重随子查询类型区分，始终保留原句基准路防漂移）
+        List<WeightedSubQuery> subQueries = new ArrayList<>();
+        String baseQuery = rewrite.originalQuery();
+        // 离线未启用 LLM 改写但命中了词表时，将词表标识符直接拼入基准向量问句
+        if (!rewrite.rewriteApplied() && !rewrite.matchedGlossaryIdentifiers().isEmpty()) {
+            baseQuery = baseQuery + " " + String.join(" ", rewrite.matchedGlossaryIdentifiers());
+        }
+        subQueries.add(new WeightedSubQuery(baseQuery, 1.0));
+
+        if (rewrite.rewriteApplied()) {
+            if (rewrite.codeSemanticQuery() != null && !rewrite.codeSemanticQuery().isBlank()) {
+                subQueries.add(new WeightedSubQuery(rewrite.codeSemanticQuery(), 1.0));
+            }
+            // Code-HyDE 假想代码片段在代码向量空间与真实 Java 方法同模态匹配，赋予较高权重 1.15
+            if (rewrite.hypotheticalCodeSnippet() != null && !rewrite.hypotheticalCodeSnippet().isBlank()) {
+                subQueries.add(new WeightedSubQuery(rewrite.hypotheticalCodeSnippet(), 1.15));
+            }
+            if (rewrite.defectHypotheses() != null) {
+                for (String hypothesis : rewrite.defectHypotheses()) {
+                    if (hypothesis != null && !hypothesis.isBlank()) {
+                        subQueries.add(new WeightedSubQuery(hypothesis, 0.7));
+                    }
+                }
+            }
+        }
+
+        if (subQueries.size() == 1) {
+            return recallVectorSemantic(repoId, subQueries.getFirst().queryText(), allSymbols, symbolById, topK);
+        }
+
+        // 符号 ID -> 多路向量子查询内部 RRF 得分累加表
+        Map<Long, Double> multiRrf = new LinkedHashMap<>();
+        for (WeightedSubQuery sq : subQueries) {
+            List<Long> singleHits = recallVectorSemantic(repoId, sq.queryText(), allSymbols, symbolById, topK);
+            for (int i = 0; i < singleHits.size(); i++) {
+                double contrib = sq.weight() / (RRF_K + (i + 1));
+                multiRrf.merge(singleHits.get(i), contrib, Double::sum);
+            }
+        }
+        return multiRrf.entrySet().stream()
+                .sorted(Map.Entry.<Long, Double>comparingByValue().reversed())
+                .limit(topK)
+                .map(Map.Entry::getKey)
+                .toList();
+    }
+
+    /**
+     * 将原始问句分词与候选代码标识符列表（含驼峰拆分）合并为有序去重的小写检索词集合。
+     *
+     * @param baseTokens           原始查询分词列表
+     * @param candidateIdentifiers 词表与改写器产出的候选代码标识符列表
+     * @return 合并去重后的检索词列表
+     */
+    private List<String> mergeTokensWithIdentifiers(List<String> baseTokens, List<String> candidateIdentifiers) {
+        LinkedHashSet<String> merged = new LinkedHashSet<>(baseTokens);
+        if (candidateIdentifiers != null) {
+            for (String id : candidateIdentifiers) {
+                if (id == null || id.isBlank()) {
+                    continue;
+                }
+                merged.addAll(tokenizeQuery(id));
+            }
+        }
+        return new ArrayList<>(merged);
+    }
+
+    /**
+     * R2 多查询子问句与融合权重载体。
+     *
+     * @param queryText 子查询文本（原始描述、双语代码语义、假想 Java 代码片段或缺陷假设）
+     * @param weight    该子查询在 R2 内部 RRF 融合中的相对权重
+     */
+    private record WeightedSubQuery(
+            /** 子查询文本 */
+            String queryText,
+            /** 相对融合权重 */
+            double weight
+    ) {
     }
 
     /**

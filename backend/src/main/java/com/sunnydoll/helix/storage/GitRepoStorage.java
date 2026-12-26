@@ -1049,6 +1049,186 @@ public class GitRepoStorage {
     }
 
     /**
+     * 读锁保护：从仓库基础镜像克隆独立任务工作副本，并在工作区内切出隔离任务分支。
+     *
+     * @param repoId           仓库 ID（供 {@code @RepoLock(READ)} 施加读锁保护镜像目录）
+     * @param mirrorDir        基础镜像目录路径
+     * @param baseBranch       基线分支名称
+     * @param taskBranch       待创建并检出的隔离任务分支名（如 {@code agent/issue-1-task-42}）
+     * @param workspaceRelPath 任务工作区相对路径（如 {@code task-42}）
+     * @return 任务隔离工作区绝对路径
+     */
+    @RepoLock(LockType.READ)
+    public Path createTaskWorkspace(Long repoId,
+                                    Path mirrorDir,
+                                    String baseBranch,
+                                    String taskBranch,
+                                    String workspaceRelPath) {
+        Path workspacesRoot = Path.of(properties.getWorkspace().getWorkspacesDir()).toAbsolutePath().normalize();
+        Path taskDir = workspacesRoot.resolve(workspaceRelPath).normalize();
+        if (!taskDir.startsWith(workspacesRoot)) {
+            throw new HelixBaseException(ResultEnum.PERMISSION_DENIED, "非法任务工作区路径: " + workspaceRelPath);
+        }
+        deleteDirectoryQuietly(taskDir);
+        try {
+            Files.createDirectories(taskDir.getParent());
+            String sourceUri = mirrorDir.toAbsolutePath().normalize().toUri().toString();
+            try (Git git = Git.cloneRepository()
+                    .setURI(sourceUri)
+                    .setDirectory(taskDir.toFile())
+                    .setBranch(baseBranch)
+                    .call()) {
+                // 在独立工作副本中新建并切换到任务隔离分支，严禁直接修改基线分支
+                git.checkout()
+                        .setCreateBranch(true)
+                        .setName(taskBranch)
+                        .call();
+            }
+            return taskDir;
+        } catch (Exception ex) {
+            deleteDirectoryQuietly(taskDir);
+            throw new HelixBaseException(ResultEnum.FAILURE, "创建任务隔离工作区失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 解析指定任务相对路径对应的绝对工作区目录。
+     *
+     * @param workspaceRelPath 任务工作区相对路径（如 {@code task-42}）
+     * @return 规范化后的任务工作区根目录
+     */
+    public Path resolveTaskWorkspaceDir(String workspaceRelPath) {
+        Path workspacesRoot = Path.of(properties.getWorkspace().getWorkspacesDir()).toAbsolutePath().normalize();
+        Path resolved = workspacesRoot.resolve(workspaceRelPath).normalize();
+        if (!resolved.startsWith(workspacesRoot)) {
+            throw new HelixBaseException(ResultEnum.PERMISSION_DENIED, "非法任务工作区路径: " + workspaceRelPath);
+        }
+        return resolved;
+    }
+
+    /**
+     * 计算任务隔离工作区相对于 HEAD 的完整 Unified Git Diff（包含未暂存修改与新增未跟踪文件）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @return Unified Diff 文本（无变更时返回空字符串）
+     */
+    public String computeWorkingDiff(Path workspaceDir) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            return "";
+        }
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            StringBuilder diffBuilder = new StringBuilder();
+
+            // 1. 直接由 JGit DiffCommand 写入 OutputStream，内部自动装配工作区 ContentSource 避免未暂存文件 Missing blob
+            ByteArrayOutputStream trackedOut = new ByteArrayOutputStream();
+            git.diff()
+                    .setOutputStream(trackedOut)
+                    .setContextLines(3)
+                    .call();
+            String trackedDiff = trackedOut.toString(StandardCharsets.UTF_8);
+            if (!trackedDiff.isBlank()) {
+                diffBuilder.append(trackedDiff);
+            }
+
+            // 2. 补充新增但尚未 git add 的未跟踪文件（跳过 target/ 等构建产物）
+            Set<String> untracked = git.status().call().getUntracked();
+            List<String> sortedUntracked = untracked.stream()
+                    .map(p -> p.replace('\\', '/'))
+                    .filter(p -> !isIgnoredRelPath(p))
+                    .sorted()
+                    .toList();
+            for (String relPath : sortedUntracked) {
+                Path file = WorkspacePathUtils.resolveSafePath(workspaceDir, relPath);
+                if (!Files.isRegularFile(file) || safeFileSize(file) > MAX_READ_FILE_BYTES) {
+                    continue;
+                }
+                String content = Files.readString(file, StandardCharsets.UTF_8);
+                String[] lines = content.isEmpty() ? new String[0] : content.split("\\R", -1);
+                if (!diffBuilder.isEmpty() && diffBuilder.charAt(diffBuilder.length() - 1) != '\n') {
+                    diffBuilder.append('\n');
+                }
+                diffBuilder.append("diff --git a/").append(relPath).append(" b/").append(relPath).append('\n')
+                        .append("new file mode 100644\n")
+                        .append("--- /dev/null\n")
+                        .append("+++ b/").append(relPath).append('\n')
+                        .append("@@ -0,0 +1,").append(lines.length).append(" @@\n");
+                for (String line : lines) {
+                    diffBuilder.append('+').append(line).append('\n');
+                }
+            }
+            return diffBuilder.toString();
+        } catch (Exception ex) {
+            log.warn("计算任务工作区 Diff 失败: {}, err={}", workspaceDir, ex.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * 列出任务隔离工作区中当前已修改、新增或删除的规范化相对路径列表（自动排除 {@code target/} 等构建目录）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @return 去重排序后的变更文件路径列表
+     */
+    public List<String> listChangedFiles(Path workspaceDir) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            return List.of();
+        }
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.api.Status status = git.status().call();
+            TreeSet<String> changed = new TreeSet<>();
+            changed.addAll(status.getModified());
+            changed.addAll(status.getChanged());
+            changed.addAll(status.getAdded());
+            changed.addAll(status.getRemoved());
+            changed.addAll(status.getMissing());
+            changed.addAll(status.getUntracked());
+            return changed.stream()
+                    .map(p -> p.replace('\\', '/'))
+                    .filter(p -> !isIgnoredRelPath(p))
+                    .toList();
+        } catch (Exception ex) {
+            log.warn("读取工作区变更文件列表失败: {}, err={}", workspaceDir, ex.getMessage());
+            return List.of();
+        }
+    }
+
+    /**
+     * 将任务隔离工作区中的单个文件恢复至 HEAD 基线状态（若为新增未跟踪文件则直接删除）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @param relativePath 目标文件相对路径
+     * @return 回滚结果说明文本
+     */
+    public String revertFileInWorkspace(Path workspaceDir, String relativePath) {
+        Path target = WorkspacePathUtils.resolveSafePath(workspaceDir, relativePath);
+        String normalizedRel = workspaceDir.toAbsolutePath().normalize()
+                .relativize(target).toString().replace('\\', '/');
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.api.Status status = git.status().call();
+            if (status.getUntracked().contains(normalizedRel)) {
+                Files.deleteIfExists(target);
+                return "已删除未跟踪的新增文件: " + normalizedRel;
+            }
+            git.checkout()
+                    .setStartPoint("HEAD")
+                    .addPath(normalizedRel)
+                    .call();
+            return "已回滚文件至 HEAD 基线版本: " + normalizedRel;
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "回滚文件失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 清理任务隔离工作区目录（用于测试或废弃任务回收）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     */
+    public void deleteTaskWorkspace(Path workspaceDir) {
+        deleteDirectoryQuietly(workspaceDir);
+    }
+
+    /**
      * 判断文件扩展名是否属于允许全文检索的源码或配置文件类型。
      *
      * @param path 目标文件路径

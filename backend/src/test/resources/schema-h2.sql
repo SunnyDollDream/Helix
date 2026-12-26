@@ -1,3 +1,9 @@
+DROP TABLE IF EXISTS task_patch_snapshot;
+DROP TABLE IF EXISTS tool_invocation_log;
+DROP TABLE IF EXISTS agent_execution_trace;
+DROP TABLE IF EXISTS task_event_log;
+DROP TABLE IF EXISTS task_comment;
+DROP TABLE IF EXISTS repo_keyword_mapping;
 DROP TABLE IF EXISTS activity_log;
 DROP TABLE IF EXISTS maintenance_task;
 DROP TABLE IF EXISTS code_file_evolution;
@@ -119,9 +125,23 @@ CREATE TABLE code_file_evolution (
     CONSTRAINT uk_evo_repo_file UNIQUE (repo_id, file_path)
 );
 
+CREATE TABLE repo_keyword_mapping (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    repo_id            BIGINT       NOT NULL,
+    keywords_json      CLOB         NOT NULL,
+    identifiers_json   CLOB         NOT NULL,
+    source_type        VARCHAR(32)  NOT NULL DEFAULT 'AUTO_LEARNED',
+    source_task_id     BIGINT       NULL,
+    hit_count          INT          NOT NULL DEFAULT 0,
+    verified_count     INT          NOT NULL DEFAULT 1,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE maintenance_task (
     id                      BIGINT PRIMARY KEY AUTO_INCREMENT,
     repo_id                 BIGINT       NOT NULL,
+    parent_task_id          BIGINT       NULL,
     title                   VARCHAR(255) NOT NULL,
     task_type               VARCHAR(32)  NOT NULL,
     description             CLOB         NOT NULL,
@@ -130,13 +150,96 @@ CREATE TABLE maintenance_task (
     base_branch             VARCHAR(64)  NOT NULL,
     task_branch             VARCHAR(128) NOT NULL,
     workspace_rel_path      VARCHAR(255) NOT NULL,
+    model_preset            VARCHAR(32)  NOT NULL DEFAULT 'PRO',
+    require_approval        TINYINT(1)   NOT NULL DEFAULT 0,
+    max_repair_rounds       INT          NOT NULL DEFAULT 3,
+    current_round           INT          NOT NULL DEFAULT 0,
     status                  VARCHAR(32)  NOT NULL DEFAULT 'CREATED',
+    risk_level              VARCHAR(16)  NULL,
+    risk_warnings_json      CLOB         NULL,
+    diagnosis_json          CLOB         NULL,
+    fix_plan_json           CLOB         NULL,
+    review_json             CLOB         NULL,
+    final_diff              CLOB         NULL,
     pr_url                  VARCHAR(512) NULL,
+    pr_number               INT          NULL,
+    error_message           CLOB         NULL,
+    total_prompt_tokens     BIGINT       NOT NULL DEFAULT 0,
+    total_completion_tokens BIGINT       NOT NULL DEFAULT 0,
     total_tokens            BIGINT       NOT NULL DEFAULT 0,
+    llm_call_count          INT          NOT NULL DEFAULT 0,
+    duration_ms             BIGINT       NOT NULL DEFAULT 0,
     created_by              BIGINT       NOT NULL,
-    finished_at             DATETIME     NULL,
+    approved_by             BIGINT       NULL,
+    approval_comment        CLOB         NULL,
+    approved_at             DATETIME     NULL,
     created_at              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at              DATETIME     NULL,
+    finished_at             DATETIME     NULL,
     updated_at              DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE task_comment (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    task_id            BIGINT       NOT NULL,
+    user_id            BIGINT       NOT NULL,
+    content            CLOB         NOT NULL,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE task_event_log (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    task_id            BIGINT       NOT NULL,
+    event_type         VARCHAR(64)  NOT NULL,
+    payload_json       CLOB         NOT NULL,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE agent_execution_trace (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    task_id            BIGINT       NOT NULL,
+    user_id            BIGINT       NOT NULL,
+    step_order         INT          NOT NULL,
+    round_no           INT          NOT NULL DEFAULT 0,
+    agent_role         VARCHAR(32)  NOT NULL,
+    model_name         VARCHAR(128) NOT NULL,
+    prompt_summary     CLOB         NULL,
+    output_json        CLOB         NULL,
+    prompt_tokens      INT          NOT NULL DEFAULT 0,
+    completion_tokens  INT          NOT NULL DEFAULT 0,
+    total_tokens       INT          NOT NULL DEFAULT 0,
+    latency_ms         BIGINT       NOT NULL DEFAULT 0,
+    success            TINYINT(1)   NOT NULL DEFAULT 1,
+    error_message      CLOB         NULL,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE tool_invocation_log (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    task_id            BIGINT       NOT NULL,
+    trace_id           BIGINT       NULL,
+    agent_role         VARCHAR(32)  NOT NULL,
+    tool_name          VARCHAR(64)  NOT NULL,
+    args_json          CLOB         NULL,
+    result_summary     CLOB         NULL,
+    success            TINYINT(1)   NOT NULL DEFAULT 1,
+    latency_ms         BIGINT       NOT NULL DEFAULT 0,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE task_patch_snapshot (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    task_id            BIGINT       NOT NULL,
+    round_no           INT          NOT NULL,
+    diff_content       CLOB         NULL,
+    changed_files_json CLOB         NULL,
+    compile_passed     TINYINT(1)   NOT NULL DEFAULT 0,
+    tests_run          INT          NOT NULL DEFAULT 0,
+    tests_passed       INT          NOT NULL DEFAULT 0,
+    tests_failed       INT          NOT NULL DEFAULT 0,
+    test_report_json   CLOB         NULL,
+    sandbox_log_tail   CLOB         NULL,
+    created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE activity_log (

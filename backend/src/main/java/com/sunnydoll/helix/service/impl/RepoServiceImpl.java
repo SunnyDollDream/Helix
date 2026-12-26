@@ -18,6 +18,7 @@ import com.sunnydoll.helix.pojo.model.resultEnum.RepoPlatformEnum;
 import com.sunnydoll.helix.pojo.model.resultEnum.ResultEnum;
 import com.sunnydoll.helix.service.ActivityService;
 import com.sunnydoll.helix.service.IssueService;
+import com.sunnydoll.helix.service.KeywordGlossaryService;
 import com.sunnydoll.helix.service.RepoIndexService;
 import com.sunnydoll.helix.service.RepoService;
 import com.sunnydoll.helix.service.SettingsService;
@@ -49,6 +50,7 @@ public class RepoServiceImpl implements RepoService {
     private final GitRepoStorage gitRepoStorage;
     private final SettingsService settingsService;
     private final IssueService issueService;
+    private final KeywordGlossaryService keywordGlossaryService;
     private final RepoIndexService repoIndexService;
     private final ActivityService activityService;
 
@@ -194,8 +196,9 @@ public class RepoServiceImpl implements RepoService {
         if (repo.getLocalBasePath() != null && !repo.getLocalBasePath().isBlank()) {
             gitRepoStorage.deleteMirror(repoId, Path.of(repo.getLocalBasePath()));
         }
-        // 同步级联清理 AST 符号、调用图、Git 演进与 Qdrant 向量索引数据，避免孤儿记录残留
+        // 同步级联清理 AST 符号、调用图、Git 演进、自学习关键词词表与 Qdrant 向量索引数据，避免孤儿记录残留
         repoIndexService.deleteRepoIndexData(repoId);
+        keywordGlossaryService.deleteByRepoId(repoId);
         repoIssueMapper.delete(new LambdaQueryWrapper<RepoIssue>().eq(RepoIssue::getRepoId, repoId));
         codeRepositoryMapper.deleteById(repoId);
 

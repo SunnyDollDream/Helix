@@ -2,8 +2,10 @@ package com.sunnydoll.helix.controller;
 
 import com.sunnydoll.helix.pojo.domain.contract.RepoProfile;
 import com.sunnydoll.helix.pojo.model.TokenModel;
+import com.sunnydoll.helix.pojo.model.request.glossary.SaveGlossaryMappingRequest;
 import com.sunnydoll.helix.pojo.model.request.repo.ImportRepoRequest;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
+import com.sunnydoll.helix.pojo.model.result.glossary.KeywordMappingResult;
 import com.sunnydoll.helix.pojo.model.result.index.GitBlameLineResult;
 import com.sunnydoll.helix.pojo.model.result.index.GitCochangeItemResult;
 import com.sunnydoll.helix.pojo.model.result.index.HybridSearchHitResult;
@@ -13,6 +15,7 @@ import com.sunnydoll.helix.pojo.model.result.repo.FileTreeNodeResult;
 import com.sunnydoll.helix.pojo.model.result.repo.RepoIndexSummaryResult;
 import com.sunnydoll.helix.pojo.model.result.repo.RepoSummaryResult;
 import com.sunnydoll.helix.service.CodeRetrievalService;
+import com.sunnydoll.helix.service.KeywordGlossaryService;
 import com.sunnydoll.helix.service.RepoIndexService;
 import com.sunnydoll.helix.service.RepoService;
 import jakarta.validation.Valid;
@@ -31,6 +34,7 @@ public class RepoController {
     private final RepoService repoService;
     private final RepoIndexService repoIndexService;
     private final CodeRetrievalService codeRetrievalService;
+    private final KeywordGlossaryService keywordGlossaryService;
 
     @GetMapping
     public CommonResult<List<RepoSummaryResult>> listRepos() {
@@ -106,5 +110,32 @@ public class RepoController {
                                                               @RequestParam(defaultValue = "1") int startLine,
                                                               @RequestParam(defaultValue = "50") int endLine) {
         return codeRetrievalService.getGitBlameContextApi(id, path, startLine, endLine);
+    }
+
+    @GetMapping("/{id}/glossary")
+    public CommonResult<List<KeywordMappingResult>> listGlossary(@PathVariable Long id) {
+        return keywordGlossaryService.listMappings(id);
+    }
+
+    @PostMapping("/{id}/glossary")
+    public CommonResult<KeywordMappingResult> createGlossary(@AuthenticationPrincipal TokenModel principal,
+                                                             @PathVariable Long id,
+                                                             @Valid @RequestBody SaveGlossaryMappingRequest request) {
+        return keywordGlossaryService.createMapping(principal.getId(), id, request);
+    }
+
+    @PutMapping("/{id}/glossary/{mappingId}")
+    public CommonResult<KeywordMappingResult> updateGlossary(@AuthenticationPrincipal TokenModel principal,
+                                                             @PathVariable Long id,
+                                                             @PathVariable Long mappingId,
+                                                             @Valid @RequestBody SaveGlossaryMappingRequest request) {
+        return keywordGlossaryService.updateMapping(principal.getId(), id, mappingId, request);
+    }
+
+    @DeleteMapping("/{id}/glossary/{mappingId}")
+    public CommonResult<Void> deleteGlossary(@AuthenticationPrincipal TokenModel principal,
+                                             @PathVariable Long id,
+                                             @PathVariable Long mappingId) {
+        return keywordGlossaryService.deleteMapping(principal.getId(), id, mappingId);
     }
 }
