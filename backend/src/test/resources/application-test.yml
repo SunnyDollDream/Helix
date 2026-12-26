@@ -34,3 +34,4 @@ helix:
   workspace:
     workspaces-dir: ./target/test-workspaces
     demo-repo-dir: ../examples/demo-spring-boot-app
+    benchmarks-dir: ../benchmarks

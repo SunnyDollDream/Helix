@@ -12,8 +12,13 @@ import com.sunnydoll.helix.util.WorkspacePathUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.jgit.api.CloneCommand;
+import org.eclipse.jgit.api.DiffCommand;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.api.MergeCommand;
+import org.eclipse.jgit.api.MergeResult;
 import org.eclipse.jgit.api.PullCommand;
+import org.eclipse.jgit.api.PushCommand;
+import org.eclipse.jgit.api.ResetCommand;
 import org.eclipse.jgit.blame.BlameResult;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
@@ -21,8 +26,13 @@ import org.eclipse.jgit.diff.RawText;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.PersonIdent;
+import org.eclipse.jgit.lib.StoredConfig;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.revwalk.filter.RevFilter;
+import org.eclipse.jgit.transport.PushResult;
+import org.eclipse.jgit.transport.RefSpec;
+import org.eclipse.jgit.transport.RemoteRefUpdate;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
 import org.eclipse.jgit.treewalk.AbstractTreeIterator;
 import org.eclipse.jgit.treewalk.CanonicalTreeParser;
@@ -68,6 +78,14 @@ public class GitRepoStorage {
     private static final int MAX_BUGFIX_DIFF_CHARS = 1500;
     /** 单次 Git Blame 查询允许返回的最大代码行窗口长度 */
     private static final int MAX_BLAME_WINDOW_LINES = 200;
+    /** 构建冲突消解双边意图时最多提取的上游基线领先提交条数 */
+    private static final int MAX_UPSTREAM_INTENT_COMMITS = 15;
+    /** 构建冲突消解上游提交上下文时的 Diff 摘要字符上限 */
+    private static final int MAX_UPSTREAM_DIFF_CHARS = 2500;
+    /** Helix 自动化提交与合并使用的默认 Git 作者名称 */
+    private static final String HELIX_GIT_AUTHOR_NAME = "Helix Agent";
+    /** Helix 自动化提交与合并使用的默认 Git 作者邮箱 */
+    private static final String HELIX_GIT_AUTHOR_EMAIL = "agent@helix.local";
     /** 从 pom.xml 中提取 Java 编译版本号的正则表达式 */
     private static final Pattern JDK_VERSION_PATTERN = Pattern.compile(
             "<(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.source)>\\s*([^<\\s]+)\\s*</");
@@ -203,6 +221,52 @@ public class GitRepoStorage {
             int lineNumber,
             /** 裁剪后的命中行文本内容 */
             String lineContent
+    ) {
+    }
+
+    /**
+     * 推送前基线合并预检执行结果。
+     *
+     * @param outcomeType       预检分类（{@code CLEAN} / {@code MERGED_CLEANLY} / {@code CONFLICT}）
+     * @param baseAdvanced      远端基线分支是否相对当前任务分支产生了新提交
+     * @param latestBaseCommit  最新远端基线提交 SHA-1 哈希
+     * @param currentHeadCommit 预检后任务分支当前 HEAD 提交 SHA-1 哈希
+     * @param conflictFiles     存在代码冲突的相对路径列表（无冲突时为空列表）
+     */
+    public record BaselineMergeOutcome(
+            /** 预检分类（CLEAN / MERGED_CLEANLY / CONFLICT） */
+            String outcomeType,
+            /** 远端基线分支是否相对当前任务分支产生了新提交 */
+            boolean baseAdvanced,
+            /** 最新远端基线提交 SHA-1 哈希 */
+            String latestBaseCommit,
+            /** 预检后任务分支当前 HEAD 提交 SHA-1 哈希 */
+            String currentHeadCommit,
+            /** 存在代码冲突的相对路径列表 */
+            List<String> conflictFiles
+    ) {
+    }
+
+    /**
+     * 智能冲突消解（{@code CONFLICT_RESOLVE}）独立子任务工作区初始化结果。
+     *
+     * @param workspaceDir           新创建的子任务隔离工作区根目录
+     * @param latestBaseCommit       最新远端基线提交 SHA-1 哈希
+     * @param sourceHeadCommit       源任务分支最新提交 SHA-1 哈希
+     * @param conflictFiles          保留冲突标记的冲突文件相对路径列表
+     * @param upstreamCommitsContext 远端基线领先提交的双边意图摘要文本
+     */
+    public record ConflictWorkspaceInitResult(
+            /** 新创建的子任务隔离工作区根目录 */
+            Path workspaceDir,
+            /** 最新远端基线提交 SHA-1 哈希 */
+            String latestBaseCommit,
+            /** 源任务分支最新提交 SHA-1 哈希 */
+            String sourceHeadCommit,
+            /** 保留冲突标记的冲突文件相对路径列表 */
+            List<String> conflictFiles,
+            /** 远端基线领先提交的双边意图摘要文本 */
+            String upstreamCommitsContext
     ) {
     }
 
@@ -1119,43 +1183,27 @@ public class GitRepoStorage {
         try (Git git = Git.open(workspaceDir.toFile())) {
             StringBuilder diffBuilder = new StringBuilder();
 
-            // 1. 直接由 JGit DiffCommand 写入 OutputStream，内部自动装配工作区 ContentSource 避免未暂存文件 Missing blob
+            // 1. 显式以 HEAD^{tree} 为旧树调用 JGit DiffCommand 对比工作区，兼顾常规修改与 MERGING 状态
             ByteArrayOutputStream trackedOut = new ByteArrayOutputStream();
-            git.diff()
+            DiffCommand diffCmd = git.diff()
                     .setOutputStream(trackedOut)
-                    .setContextLines(3)
-                    .call();
+                    .setContextLines(3);
+            ObjectId headTreeId = git.getRepository().resolve("HEAD^{tree}");
+            if (headTreeId != null) {
+                CanonicalTreeParser headTree = new CanonicalTreeParser();
+                try (ObjectReader reader = git.getRepository().newObjectReader()) {
+                    headTree.reset(reader, headTreeId);
+                }
+                diffCmd.setOldTree(headTree);
+            }
+            diffCmd.call();
             String trackedDiff = trackedOut.toString(StandardCharsets.UTF_8);
             if (!trackedDiff.isBlank()) {
                 diffBuilder.append(trackedDiff);
             }
 
             // 2. 补充新增但尚未 git add 的未跟踪文件（跳过 target/ 等构建产物）
-            Set<String> untracked = git.status().call().getUntracked();
-            List<String> sortedUntracked = untracked.stream()
-                    .map(p -> p.replace('\\', '/'))
-                    .filter(p -> !isIgnoredRelPath(p))
-                    .sorted()
-                    .toList();
-            for (String relPath : sortedUntracked) {
-                Path file = WorkspacePathUtils.resolveSafePath(workspaceDir, relPath);
-                if (!Files.isRegularFile(file) || safeFileSize(file) > MAX_READ_FILE_BYTES) {
-                    continue;
-                }
-                String content = Files.readString(file, StandardCharsets.UTF_8);
-                String[] lines = content.isEmpty() ? new String[0] : content.split("\\R", -1);
-                if (!diffBuilder.isEmpty() && diffBuilder.charAt(diffBuilder.length() - 1) != '\n') {
-                    diffBuilder.append('\n');
-                }
-                diffBuilder.append("diff --git a/").append(relPath).append(" b/").append(relPath).append('\n')
-                        .append("new file mode 100644\n")
-                        .append("--- /dev/null\n")
-                        .append("+++ b/").append(relPath).append('\n')
-                        .append("@@ -0,0 +1,").append(lines.length).append(" @@\n");
-                for (String line : lines) {
-                    diffBuilder.append('+').append(line).append('\n');
-                }
-            }
+            appendUntrackedFilesDiff(workspaceDir, git, diffBuilder);
             return diffBuilder.toString();
         } catch (Exception ex) {
             log.warn("计算任务工作区 Diff 失败: {}, err={}", workspaceDir, ex.getMessage());
@@ -1164,7 +1212,95 @@ public class GitRepoStorage {
     }
 
     /**
-     * 列出任务隔离工作区中当前已修改、新增或删除的规范化相对路径列表（自动排除 {@code target/} 等构建目录）。
+     * 计算任务隔离工作区相对于目标基线（自动适配未提交修改、已提交任务分支及合并基线后状态）的净 Unified Git Diff。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @param baseBranch   目标基线分支名称
+     * @return 任务净变更 Unified Diff 文本（无变更时返回空字符串）
+     */
+    public String computeTaskNetDiff(Path workspaceDir, String baseBranch) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            return "";
+        }
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.lib.Repository repository = git.getRepository();
+            ObjectId baseCommitId = resolveNetDiffBaseCommit(repository, baseBranch);
+            if (baseCommitId == null) {
+                return computeWorkingDiff(workspaceDir);
+            }
+            // 聚合已追踪变更与未跟踪新文件的净 Diff 输出缓冲
+            StringBuilder diffBuilder = new StringBuilder();
+            ByteArrayOutputStream trackedOut = new ByteArrayOutputStream();
+            try (RevWalk revWalk = new RevWalk(repository);
+                 ObjectReader reader = repository.newObjectReader()) {
+                RevCommit baseCommit = revWalk.parseCommit(baseCommitId);
+                CanonicalTreeParser baseTree = new CanonicalTreeParser();
+                baseTree.reset(reader, baseCommit.getTree().getId());
+                git.diff()
+                        .setOldTree(baseTree)
+                        .setOutputStream(trackedOut)
+                        .setContextLines(3)
+                        .call();
+            }
+            String trackedDiff = trackedOut.toString(StandardCharsets.UTF_8);
+            if (!trackedDiff.isBlank()) {
+                diffBuilder.append(trackedDiff);
+            }
+            appendUntrackedFilesDiff(workspaceDir, git, diffBuilder);
+            return diffBuilder.toString();
+        } catch (Exception ex) {
+            log.warn("计算任务净 Diff 失败，回退工作区 Diff: {}, err={}", workspaceDir, ex.getMessage());
+            return computeWorkingDiff(workspaceDir);
+        }
+    }
+
+    /**
+     * 列出任务隔离工作区相对于目标基线的全部净变更文件相对路径列表（合并已提交变更与工作区未提交/冲突文件）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @param baseBranch   目标基线分支名称
+     * @return 去重排序后的净变更文件路径列表
+     */
+    public List<String> listTaskNetChangedFiles(Path workspaceDir, String baseBranch) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            return List.of();
+        }
+        // 汇总已提交差异文件与工作区未提交文件的有序去重集合
+        TreeSet<String> netFiles = new TreeSet<>(listChangedFiles(workspaceDir));
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.lib.Repository repository = git.getRepository();
+            ObjectId baseCommitId = resolveNetDiffBaseCommit(repository, baseBranch);
+            ObjectId headId = repository.resolve("HEAD");
+            if (baseCommitId != null && headId != null && !baseCommitId.equals(headId)) {
+                try (RevWalk revWalk = new RevWalk(repository);
+                     ObjectReader reader = repository.newObjectReader();
+                     DiffFormatter scanner = new DiffFormatter(DisabledOutputStream.INSTANCE)) {
+                    CanonicalTreeParser oldTree = new CanonicalTreeParser();
+                    oldTree.reset(reader, revWalk.parseCommit(baseCommitId).getTree().getId());
+                    CanonicalTreeParser newTree = new CanonicalTreeParser();
+                    newTree.reset(reader, revWalk.parseCommit(headId).getTree().getId());
+                    scanner.setRepository(repository);
+                    for (DiffEntry entry : scanner.scan(oldTree, newTree)) {
+                        String path = entry.getChangeType() == DiffEntry.ChangeType.DELETE
+                                ? entry.getOldPath()
+                                : entry.getNewPath();
+                        if (path != null && !path.isBlank() && !DiffEntry.DEV_NULL.equals(path)) {
+                            String normalized = path.replace('\\', '/');
+                            if (!isIgnoredRelPath(normalized)) {
+                                netFiles.add(normalized);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("计算任务净变更文件列表异常: {}, err={}", workspaceDir, ex.getMessage());
+        }
+        return new ArrayList<>(netFiles);
+    }
+
+    /**
+     * 列出任务隔离工作区中当前已修改、新增、删除或处于合并冲突态的规范化相对路径列表（自动排除 {@code target/} 等构建目录）。
      *
      * @param workspaceDir 任务工作区根目录
      * @return 去重排序后的变更文件路径列表
@@ -1175,6 +1311,7 @@ public class GitRepoStorage {
         }
         try (Git git = Git.open(workspaceDir.toFile())) {
             org.eclipse.jgit.api.Status status = git.status().call();
+            // 去重并按字典序保存全部工作区变更与未解决冲突文件路径
             TreeSet<String> changed = new TreeSet<>();
             changed.addAll(status.getModified());
             changed.addAll(status.getChanged());
@@ -1182,6 +1319,7 @@ public class GitRepoStorage {
             changed.addAll(status.getRemoved());
             changed.addAll(status.getMissing());
             changed.addAll(status.getUntracked());
+            changed.addAll(status.getConflicting());
             return changed.stream()
                     .map(p -> p.replace('\\', '/'))
                     .filter(p -> !isIgnoredRelPath(p))
@@ -1190,6 +1328,487 @@ public class GitRepoStorage {
             log.warn("读取工作区变更文件列表失败: {}, err={}", workspaceDir, ex.getMessage());
             return List.of();
         }
+    }
+
+    /**
+     * 扫描任务隔离工作区中的非忽略文本文件，检测是否残留未清除的 Git 合并冲突标记（{@code <<<<<<< } / {@code >>>>>>> }）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @return 仍包含残留冲突标记的相对路径列表（无残留返回空列表）
+     */
+    public List<String> findResidualConflictMarkerFiles(Path workspaceDir) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            return List.of();
+        }
+        Path normalizedRoot = workspaceDir.toAbsolutePath().normalize();
+        // 检测到残留冲突标记的文件相对路径有序列表
+        List<String> offending = new ArrayList<>();
+        try (Stream<Path> stream = Files.walk(normalizedRoot)) {
+            List<Path> files = stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> !isUnderIgnoredDir(normalizedRoot, p))
+                    .filter(p -> safeFileSize(p) <= MAX_READ_FILE_BYTES)
+                    .sorted()
+                    .toList();
+            for (Path file : files) {
+                try {
+                    List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+                    boolean hasMarker = lines.stream().anyMatch(
+                            line -> line.startsWith("<<<<<<< ") || line.startsWith(">>>>>>> "));
+                    if (hasMarker) {
+                        offending.add(normalizedRoot.relativize(file).toString().replace('\\', '/'));
+                    }
+                } catch (IOException ignored) {
+                    // 跳过非 UTF-8 二进制资源文件
+                }
+            }
+        } catch (IOException ex) {
+            log.warn("扫描工作区残留冲突标记失败: {}, err={}", workspaceDir, ex.getMessage());
+        }
+        return offending;
+    }
+
+    /**
+     * 若任务工作区存在未提交变更或待收尾的合并态（{@code MERGE_HEAD}），自动暂存非忽略文件并在当前任务分支创建规范提交。
+     *
+     * @param workspaceDir  任务工作区根目录
+     * @param commitMessage Git 提交说明文本
+     * @return 提交后的当前 HEAD SHA-1 哈希
+     */
+    public String commitTaskWorkingChangesIfNeeded(Path workspaceDir, String commitMessage) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "任务隔离工作区目录不存在");
+        }
+        String safeMessage = (commitMessage != null && !commitMessage.isBlank())
+                ? commitMessage.trim()
+                : "chore: save helix task working changes";
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.lib.Repository repository = git.getRepository();
+            ensureLocalGitIdentity(repository);
+
+            List<String> changedFiles = listChangedFiles(workspaceDir);
+            for (String relPath : changedFiles) {
+                Path target = WorkspacePathUtils.resolveSafePath(workspaceDir, relPath);
+                if (Files.exists(target)) {
+                    git.add().addFilepattern(relPath).call();
+                } else {
+                    git.rm().setCached(true).addFilepattern(relPath).call();
+                }
+            }
+
+            org.eclipse.jgit.api.Status status = git.status().call();
+            boolean hasStagedChanges = !status.getAdded().isEmpty()
+                    || !status.getChanged().isEmpty()
+                    || !status.getRemoved().isEmpty();
+            List<ObjectId> mergeHeads = repository.readMergeHeads();
+            boolean inMergeState = mergeHeads != null && !mergeHeads.isEmpty();
+
+            if (hasStagedChanges || inMergeState) {
+                PersonIdent helixIdent = new PersonIdent(HELIX_GIT_AUTHOR_NAME, HELIX_GIT_AUTHOR_EMAIL);
+                git.commit()
+                        .setAuthor(helixIdent)
+                        .setCommitter(helixIdent)
+                        .setMessage(safeMessage)
+                        .call();
+            }
+            ObjectId head = repository.resolve("HEAD");
+            return head != null ? head.getName() : "";
+        } catch (HelixBaseException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "提交任务分支变更失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 读锁保护：拉取镜像最新基线分支并在任务工作区执行三方合并预检；无冲突时自动完成合入，存在冲突时立即回滚工作区至合并前提交并返回冲突文件清单。
+     *
+     * @param repoId        仓库 ID（供 {@code @RepoLock(READ)} 保护基础镜像目录读取）
+     * @param workspaceDir  任务隔离工作区根目录
+     * @param baseBranch    基线分支名称
+     * @param commitMessage 预检前若工作区有未提交变更所使用的提交说明
+     * @return 基线合并预检结果（CLEAN / MERGED_CLEANLY / CONFLICT）
+     */
+    @RepoLock(LockType.READ)
+    public BaselineMergeOutcome inspectAndTryMergeBaseline(Long repoId,
+                                                           Path workspaceDir,
+                                                           String baseBranch,
+                                                           String commitMessage) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "任务隔离工作区不存在，无法执行合并预检");
+        }
+        String preMergeHash = commitTaskWorkingChangesIfNeeded(workspaceDir, commitMessage);
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            org.eclipse.jgit.lib.Repository repository = git.getRepository();
+            ensureLocalGitIdentity(repository);
+
+            // 从本地基础镜像（任务工作区的 origin）拉取最新基线提交引用
+            git.fetch().setRemote("origin").call();
+
+            ObjectId preMergeHead = repository.resolve("HEAD");
+            ObjectId remoteBaseId = repository.resolve("refs/remotes/origin/" + baseBranch);
+            if (remoteBaseId == null || preMergeHead == null) {
+                return new BaselineMergeOutcome("CLEAN", false, preMergeHash, preMergeHash, List.of());
+            }
+
+            try (RevWalk revWalk = new RevWalk(repository)) {
+                RevCommit remoteBaseCommit = revWalk.parseCommit(remoteBaseId);
+                RevCommit headCommit = revWalk.parseCommit(preMergeHead);
+                if (revWalk.isMergedInto(remoteBaseCommit, headCommit)) {
+                    return new BaselineMergeOutcome(
+                            "CLEAN", false, remoteBaseId.getName(), preMergeHead.getName(), List.of());
+                }
+            }
+
+            // 远端基线已有领先提交，尝试无快进三方合并
+            MergeResult mergeResult = git.merge()
+                    .include(remoteBaseId)
+                    .setCommit(true)
+                    .setFastForward(MergeCommand.FastForwardMode.NO_FF)
+                    .setMessage("chore(merge): sync latest origin/" + baseBranch)
+                    .call();
+
+            if (mergeResult.getMergeStatus().isSuccessful()) {
+                String newHead = mergeResult.getNewHead() != null
+                        ? mergeResult.getNewHead().getName()
+                        : readHeadCommitHash(workspaceDir);
+                return new BaselineMergeOutcome(
+                        "MERGED_CLEANLY", true, remoteBaseId.getName(), newHead, List.of());
+            }
+
+            // 检测到冲突或合并失败：收集冲突文件清单并立刻中止合并，硬回滚回合并前干净提交
+            List<String> conflictFiles = extractConflictFiles(mergeResult);
+            abortAndResetHard(git, preMergeHead);
+            return new BaselineMergeOutcome(
+                    "CONFLICT", true, remoteBaseId.getName(), preMergeHead.getName(), conflictFiles);
+        } catch (HelixBaseException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "执行远端基线合并预检失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 读锁保护：基于源任务分支与最新镜像基线创建 {@code CONFLICT_RESOLVE} 独立子任务工作区，
+     * 执行 {@code git merge --no-commit origin/<baseBranch>} 保留标准冲突标记，并提取远端基线领先提交意图摘要（不修改源任务工作区）。
+     *
+     * @param repoId                仓库 ID（供 {@code @RepoLock(READ)} 保护基础镜像目录读取）
+     * @param mirrorDir             基础镜像目录路径
+     * @param sourceWorkspaceDir    源任务隔离工作区目录
+     * @param baseBranch            目标基线分支名称
+     * @param childTaskBranch       新创建的冲突消解子任务分支名
+     * @param childWorkspaceRelPath 子任务隔离工作区相对路径（如 {@code task-99}）
+     * @param sourceCommitMessage   源任务存在未提交修改时使用的规范提交说明
+     * @return 子任务工作区路径、冲突文件清单与上游领先提交意图摘要
+     */
+    @RepoLock(LockType.READ)
+    public ConflictWorkspaceInitResult createConflictResolveWorkspace(Long repoId,
+                                                                      Path mirrorDir,
+                                                                      Path sourceWorkspaceDir,
+                                                                      String baseBranch,
+                                                                      String childTaskBranch,
+                                                                      String childWorkspaceRelPath,
+                                                                      String sourceCommitMessage) {
+        if (sourceWorkspaceDir == null || !Files.isDirectory(sourceWorkspaceDir)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "源任务工作区不存在，无法发起冲突消解");
+        }
+        // 确保源任务工作区修改已提交在其源分支上，以便子任务只读 fetch 而不破坏源工作区
+        String sourceHeadHash = commitTaskWorkingChangesIfNeeded(sourceWorkspaceDir, sourceCommitMessage);
+
+        Path childTaskDir = resolveTaskWorkspaceDir(childWorkspaceRelPath);
+        deleteDirectoryQuietly(childTaskDir);
+        try {
+            Files.createDirectories(childTaskDir.getParent());
+            String mirrorUri = mirrorDir.toAbsolutePath().normalize().toUri().toString();
+            String sourceUri = sourceWorkspaceDir.toAbsolutePath().normalize().toUri().toString();
+
+            try (Git git = Git.cloneRepository()
+                    .setURI(mirrorUri)
+                    .setDirectory(childTaskDir.toFile())
+                    .setBranch(baseBranch)
+                    .call()) {
+                org.eclipse.jgit.lib.Repository repository = git.getRepository();
+                ensureLocalGitIdentity(repository);
+
+                // 从源任务工作区只读 fetch 其 HEAD 到子任务独立分支并检出
+                git.fetch()
+                        .setRemote(sourceUri)
+                        .setRefSpecs(new RefSpec("HEAD:refs/heads/" + childTaskBranch))
+                        .call();
+                git.checkout()
+                        .setName(childTaskBranch)
+                        .call();
+
+                ObjectId headId = repository.resolve("HEAD");
+                ObjectId remoteBaseId = repository.resolve("refs/remotes/origin/" + baseBranch);
+                if (headId == null || remoteBaseId == null) {
+                    throw new HelixBaseException(ResultEnum.FAILURE, "无法解析冲突消解工作区的分支引用");
+                }
+
+                // 提取远端基线领先于源任务分支的提交说明与精简 Diff，用于构造双边意图上下文
+                String upstreamContext = buildUpstreamLeadingCommitsSummary(repository, remoteBaseId, headId);
+
+                // 执行 --no-commit 合并以在工作区保留冲突文件标记（<<<<<<< / ======= / >>>>>>>）
+                MergeResult mergeResult = git.merge()
+                        .include(remoteBaseId)
+                        .setCommit(false)
+                        .setFastForward(MergeCommand.FastForwardMode.NO_FF)
+                        .call();
+
+                if (mergeResult.getMergeStatus().isSuccessful()) {
+                    throw new HelixBaseException(ResultEnum.INVALID_PARAM,
+                            "当前任务分支与最新远端基线不存在代码冲突，请直接使用合并预检（check-merge）自动合入重验");
+                }
+
+                List<String> conflictFiles = extractConflictFiles(mergeResult);
+                if (conflictFiles.isEmpty()) {
+                    throw new HelixBaseException(ResultEnum.FAILURE,
+                            "合并预演失败但未识别到具体冲突文件（状态：" + mergeResult.getMergeStatus() + "）");
+                }
+
+                return new ConflictWorkspaceInitResult(
+                        childTaskDir,
+                        remoteBaseId.getName(),
+                        sourceHeadHash,
+                        conflictFiles,
+                        upstreamContext);
+            }
+        } catch (HelixBaseException ex) {
+            deleteDirectoryQuietly(childTaskDir);
+            throw ex;
+        } catch (Exception ex) {
+            deleteDirectoryQuietly(childTaskDir);
+            throw new HelixBaseException(ResultEnum.FAILURE, "初始化冲突消解子任务工作区失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 将任务隔离工作区中的指定隔离分支推送至远端 Git 仓库（支持 HTTPS PAT 认证及本地测试裸仓 URI）。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @param remoteUrl    目标远端仓库地址（严禁推送至基线主分支）
+     * @param taskBranch   隔离任务分支名称
+     * @param pat          可选访问令牌（HTTPS 推送认证使用）
+     */
+    public void pushTaskBranch(Path workspaceDir, String remoteUrl, String taskBranch, String pat) {
+        if (workspaceDir == null || !Files.isDirectory(workspaceDir)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "任务隔离工作区不存在，无法推送分支");
+        }
+        if (remoteUrl == null || remoteUrl.isBlank()) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM, "远端仓库推送地址为空");
+        }
+        try (Git git = Git.open(workspaceDir.toFile())) {
+            PushCommand pushCmd = git.push()
+                    .setRemote(remoteUrl)
+                    .setRefSpecs(new RefSpec("refs/heads/" + taskBranch + ":refs/heads/" + taskBranch));
+            if (pat != null && !pat.isBlank() && (remoteUrl.startsWith("http://") || remoteUrl.startsWith("https://"))) {
+                pushCmd.setCredentialsProvider(new UsernamePasswordCredentialsProvider("x-access-token", pat));
+            }
+            Iterable<PushResult> results = pushCmd.call();
+            for (PushResult result : results) {
+                for (RemoteRefUpdate update : result.getRemoteUpdates()) {
+                    RemoteRefUpdate.Status st = update.getStatus();
+                    if (st != RemoteRefUpdate.Status.OK && st != RemoteRefUpdate.Status.UP_TO_DATE) {
+                        String detail = update.getMessage() != null ? update.getMessage() : st.name();
+                        throw new HelixBaseException(ResultEnum.FAILURE, "推送任务分支失败: " + detail);
+                    }
+                }
+            }
+        } catch (HelixBaseException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new HelixBaseException(ResultEnum.FAILURE, "推送任务分支至远端失败: " + ex.getMessage());
+        }
+    }
+
+    /**
+     * 补充工作区中尚未被 Git 追踪的新增文件（自动排除 {@code target/} 等构建目录）为标准 Unified Diff 片段。
+     *
+     * @param workspaceDir 任务工作区根目录
+     * @param git          已打开的 JGit 实例
+     * @param diffBuilder  Diff 输出拼接缓冲
+     * @throws Exception 读取状态或文件失败时抛出
+     */
+    private void appendUntrackedFilesDiff(Path workspaceDir, Git git, StringBuilder diffBuilder) throws Exception {
+        Set<String> untracked = git.status().call().getUntracked();
+        List<String> sortedUntracked = untracked.stream()
+                .map(p -> p.replace('\\', '/'))
+                .filter(p -> !isIgnoredRelPath(p))
+                .sorted()
+                .toList();
+        for (String relPath : sortedUntracked) {
+            Path file = WorkspacePathUtils.resolveSafePath(workspaceDir, relPath);
+            if (!Files.isRegularFile(file) || safeFileSize(file) > MAX_READ_FILE_BYTES) {
+                continue;
+            }
+            String content = Files.readString(file, StandardCharsets.UTF_8);
+            String[] lines = content.isEmpty() ? new String[0] : content.split("\\R", -1);
+            if (!diffBuilder.isEmpty() && diffBuilder.charAt(diffBuilder.length() - 1) != '\n') {
+                diffBuilder.append('\n');
+            }
+            diffBuilder.append("diff --git a/").append(relPath).append(" b/").append(relPath).append('\n')
+                    .append("new file mode 100644\n")
+                    .append("--- /dev/null\n")
+                    .append("+++ b/").append(relPath).append('\n')
+                    .append("@@ -0,0 +1,").append(lines.length).append(" @@\n");
+            for (String line : lines) {
+                diffBuilder.append('+').append(line).append('\n');
+            }
+        }
+    }
+
+    /**
+     * 计算任务净 Diff 的对比基准提交：
+     * 1) 处于 {@code MERGING} 态时以 {@code MERGE_HEAD}（最新远端基线）为基准；
+     * 2) {@code origin/<baseBranch>} 已合入 HEAD 时以 {@code origin/<baseBranch>} 为基准；
+     * 3) 否则以 {@code merge-base(HEAD, origin/<baseBranch>)} 为基准（无远端引用时回退 HEAD）。
+     *
+     * @param repository JGit 仓库实例
+     * @param baseBranch 目标基线分支名
+     * @return 基准提交 ObjectId（解析失败时返回 null）
+     */
+    private ObjectId resolveNetDiffBaseCommit(org.eclipse.jgit.lib.Repository repository, String baseBranch) {
+        try {
+            List<ObjectId> mergeHeads = repository.readMergeHeads();
+            if (mergeHeads != null && !mergeHeads.isEmpty()) {
+                return mergeHeads.getFirst();
+            }
+            ObjectId headId = repository.resolve("HEAD");
+            if (headId == null) {
+                return null;
+            }
+            ObjectId originBaseId = (baseBranch != null && !baseBranch.isBlank())
+                    ? repository.resolve("refs/remotes/origin/" + baseBranch)
+                    : null;
+            if (originBaseId == null) {
+                return headId;
+            }
+            try (RevWalk revWalk = new RevWalk(repository)) {
+                RevCommit headCommit = revWalk.parseCommit(headId);
+                RevCommit originCommit = revWalk.parseCommit(originBaseId);
+                if (revWalk.isMergedInto(originCommit, headCommit)) {
+                    return originBaseId;
+                }
+            }
+            try (RevWalk mergeBaseWalk = new RevWalk(repository)) {
+                mergeBaseWalk.setRevFilter(RevFilter.MERGE_BASE);
+                mergeBaseWalk.markStart(mergeBaseWalk.parseCommit(headId));
+                mergeBaseWalk.markStart(mergeBaseWalk.parseCommit(originBaseId));
+                RevCommit base = mergeBaseWalk.next();
+                return base != null ? base.getId() : headId;
+            }
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * 确保目标本地 Git 仓库已配置确定性的提交者姓名与邮箱，防止 JGit 合并提交在无全局 gitconfig 的容器中失败。
+     *
+     * @param repository JGit 仓库实例
+     * @throws IOException 保存配置失败时抛出
+     */
+    private void ensureLocalGitIdentity(org.eclipse.jgit.lib.Repository repository) throws IOException {
+        StoredConfig config = repository.getConfig();
+        if (config.getString("user", null, "name") == null) {
+            config.setString("user", null, "name", HELIX_GIT_AUTHOR_NAME);
+        }
+        if (config.getString("user", null, "email") == null) {
+            config.setString("user", null, "email", HELIX_GIT_AUTHOR_EMAIL);
+        }
+        config.save();
+    }
+
+    /**
+     * 从 JGit {@link MergeResult} 中提取去重排序后的冲突或阻断文件路径列表。
+     *
+     * @param mergeResult JGit 合并执行结果
+     * @return 规范化后的冲突文件路径列表
+     */
+    private List<String> extractConflictFiles(MergeResult mergeResult) {
+        // 去重有序汇总冲突与失败路径集合
+        TreeSet<String> files = new TreeSet<>();
+        if (mergeResult.getConflicts() != null) {
+            for (String path : mergeResult.getConflicts().keySet()) {
+                files.add(path.replace('\\', '/'));
+            }
+        }
+        if (mergeResult.getFailingPaths() != null) {
+            for (String path : mergeResult.getFailingPaths().keySet()) {
+                files.add(path.replace('\\', '/'));
+            }
+        }
+        return new ArrayList<>(files);
+    }
+
+    /**
+     * 彻底中止未完成的冲突合并状态并将索引与工作区硬回滚至指定干净提交。
+     *
+     * @param git         JGit 实例
+     * @param resetTarget 回滚目标提交 ID
+     */
+    private void abortAndResetHard(Git git, ObjectId resetTarget) {
+        try {
+            org.eclipse.jgit.lib.Repository repo = git.getRepository();
+            repo.writeMergeCommitMsg(null);
+            repo.writeMergeHeads(null);
+            git.reset()
+                    .setMode(ResetCommand.ResetType.HARD)
+                    .setRef(resetTarget.getName())
+                    .call();
+        } catch (Exception ex) {
+            log.warn("回滚冲突合并工作区失败: {}", ex.getMessage());
+        }
+    }
+
+    /**
+     * 遍历远端基线领先于源任务分支的提交历史（最多 {@value #MAX_UPSTREAM_INTENT_COMMITS} 条），组装双边意图上下文摘要。
+     *
+     * @param repository   子任务 JGit 仓库实例
+     * @param remoteBaseId 远端基线最新提交 ID
+     * @param sourceHeadId 源任务分支当前 HEAD 提交 ID
+     * @return Markdown 格式的上游领先提交意图与精简 Diff 摘要
+     */
+    private String buildUpstreamLeadingCommitsSummary(org.eclipse.jgit.lib.Repository repository,
+                                                      ObjectId remoteBaseId,
+                                                      ObjectId sourceHeadId) {
+        StringBuilder sb = new StringBuilder();
+        // 已累计写入的 Diff 摘要字符数计数器（用于受控截断）
+        int diffBudgetUsed = 0;
+        // 已遍历的上游领先提交计数
+        int commitCount = 0;
+        try (RevWalk revWalk = new RevWalk(repository);
+             ObjectReader reader = repository.newObjectReader()) {
+            revWalk.markStart(revWalk.parseCommit(remoteBaseId));
+            revWalk.markUninteresting(revWalk.parseCommit(sourceHeadId));
+            for (RevCommit commit : revWalk) {
+                if (commitCount >= MAX_UPSTREAM_INTENT_COMMITS) {
+                    break;
+                }
+                commitCount++;
+                String shortSha = commit.getName().substring(0, Math.min(8, commit.getName().length()));
+                String author = commit.getAuthorIdent() != null ? commit.getAuthorIdent().getName() : "unknown";
+                String msg = commit.getFullMessage() != null ? commit.getFullMessage().trim() : "";
+                CommitDiffAnalysis analysis = analyzeCommitDiff(repository, reader, commit);
+                sb.append("- `").append(shortSha).append("` (").append(author).append("): ")
+                        .append(msg.replace("\n", " ")).append("\n");
+                if (!analysis.changedFiles().isEmpty()) {
+                    sb.append("  变更文件: ").append(String.join(", ", analysis.changedFiles())).append("\n");
+                }
+                if (analysis.unifiedDiffSummary() != null && !analysis.unifiedDiffSummary().isBlank()
+                        && diffBudgetUsed < MAX_UPSTREAM_DIFF_CHARS) {
+                    int remaining = MAX_UPSTREAM_DIFF_CHARS - diffBudgetUsed;
+                    String snippet = analysis.unifiedDiffSummary().length() > remaining
+                            ? analysis.unifiedDiffSummary().substring(0, remaining) + "\n...[truncated]"
+                            : analysis.unifiedDiffSummary();
+                    diffBudgetUsed += snippet.length();
+                    sb.append("```diff\n").append(snippet).append("\n```\n");
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("提取远端基线领先提交意图失败: {}", ex.getMessage());
+        }
+        return sb.isEmpty() ? "（未能提取远端基线领先提交记录）" : sb.toString();
     }
 
     /**

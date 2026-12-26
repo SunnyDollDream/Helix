@@ -76,6 +76,38 @@ public class CoderRepairAgent {
     }
 
     /**
+     * 基准对比实验（{@code BASELINE_LLM} / {@code BASELINE_SINGLE_AGENT}）专用单次直改入口：
+     * 不依赖前置诊断报告与修复方案，直接基于原始问题描述与受限工具执行单轮代码修改并输出 {@link ImplementationSummary}。
+     *
+     * @param task            维护任务实体
+     * @param tools           按基线模式裁剪后的授权工具数组
+     * @param modeDescription 基线模式中文说明
+     * @param execContext     任务执行上下文
+     * @return 单轮代码实现摘要
+     */
+    public ImplementationSummary implementDirectBaseline(MaintenanceTask task,
+                                                         ToolCallback[] tools,
+                                                         String modeDescription,
+                                                         AgentExecutionContext execContext) {
+        execContext.setCurrentRole("CODER_REPAIR");
+        eventBroadcaster.publish(task.getId(), "AGENT_STARTED", Map.of(
+                "taskId", task.getId(),
+                "agentRole", "CODER_REPAIR",
+                "roundNo", execContext.getCurrentRound(),
+                "message", modeDescription + "：单轮直接修改代码并补充单元测试"
+        ));
+
+        String systemPrompt = PromptTemplateLoader.load("coder-repair-agent.md", FALLBACK_PROMPT);
+        StringBuilder sb = new StringBuilder();
+        sb.append("## 基准评测单轮直接修复任务（").append(modeDescription).append("）\n")
+                .append("- 类型：").append(task.getTaskType()).append("\n")
+                .append("- 标题：").append(task.getTitle()).append("\n")
+                .append("- 详细描述：\n").append(task.getDescription()).append("\n\n")
+                .append("请直接使用可用工具定位并修改代码、补充单元测试，最后仅输出符合 ImplementationSummary 结构的合法 JSON 代码块。");
+        return executeWithRetry(sb.toString(), systemPrompt, execContext, tools);
+    }
+
+    /**
      * 带 JSON 容错重试执行代码实现/修复模型推理并解析为 {@link ImplementationSummary}。
      *
      * @param baseUserPrompt 初始用户提示词

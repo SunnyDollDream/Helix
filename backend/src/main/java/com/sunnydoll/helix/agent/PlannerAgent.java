@@ -65,7 +65,7 @@ public class PlannerAgent {
     private final TaskEventBroadcaster eventBroadcaster;
 
     /**
-     * 基于诊断报告与仓库演进经验生成修改与测试规划方案。
+     * 基于诊断报告与仓库演进经验生成修改与测试规划方案（默认启用 Commit-as-Memory 与 Git 共变提示）。
      *
      * @param task             维护任务实体
      * @param diagnosis        诊断分析报告
@@ -77,27 +77,48 @@ public class PlannerAgent {
                         DiagnosisReport diagnosis,
                         String rejectionComment,
                         AgentExecutionContext execContext) {
+        return plan(task, diagnosis, rejectionComment, execContext, true);
+    }
+
+    /**
+     * 基于诊断报告生成修改与测试规划方案，支持在消融实验中显式开关 Git 历史修复经验与共变提示注入。
+     *
+     * @param task               维护任务实体
+     * @param diagnosis          诊断分析报告
+     * @param rejectionComment   若由人工打回重规划，附带审批人的修改意见（首次规划为 null）
+     * @param execContext        任务执行上下文
+     * @param enableGitEvolution 是否启用 Commit-as-Memory 与 Git 共变提示（消融实验去除 Git 时为 false）
+     * @return 结构化修改方案 {@link FixPlan}
+     */
+    public FixPlan plan(MaintenanceTask task,
+                        DiagnosisReport diagnosis,
+                        String rejectionComment,
+                        AgentExecutionContext execContext,
+                        boolean enableGitEvolution) {
         execContext.setCurrentRole("PLANNER");
         eventBroadcaster.publish(task.getId(), "AGENT_STARTED", Map.of(
                 "taskId", task.getId(),
                 "agentRole", "PLANNER",
                 "roundNo", execContext.getCurrentRound(),
-                "message", "方案规划 Agent 启动：结合历史相似 Fix 案例与共变提示生成修复计划"
+                "message", enableGitEvolution
+                        ? "方案规划 Agent 启动：结合历史相似 Fix 案例与共变提示生成修复计划"
+                        : "方案规划 Agent 启动（消融模式：未注入 Git 演进与历史修复经验）"
         ));
 
         // 1. 检索本仓库历史上最相似的 3 条 Bugfix 案例（Commit-as-Memory 动态 Few-Shot）
-        String memoryQuery = task.getTitle() + " " + (diagnosis != null && diagnosis.rootCauses() != null
-                ? String.join(" ", diagnosis.rootCauses()) : "");
-        List<SimilarFixCommitResult> similarFixes = codeRetrievalService.searchSimilarFixCommits(
-                task.getRepoId(), memoryQuery, 3);
-
+        List<SimilarFixCommitResult> similarFixes = List.of();
         // 2. 收集受影响文件的 Git 高频共变提示（文件路径 -> 共变关联列表）
         Map<String, List<GitCochangeItemResult>> cochangeHints = new LinkedHashMap<>();
-        if (diagnosis != null && diagnosis.impactedFiles() != null) {
-            for (String file : diagnosis.impactedFiles()) {
-                List<GitCochangeItemResult> items = codeRetrievalService.getGitCochange(task.getRepoId(), file, 5);
-                if (!items.isEmpty()) {
-                    cochangeHints.put(file, items);
+        if (enableGitEvolution) {
+            String memoryQuery = task.getTitle() + " " + (diagnosis != null && diagnosis.rootCauses() != null
+                    ? String.join(" ", diagnosis.rootCauses()) : "");
+            similarFixes = codeRetrievalService.searchSimilarFixCommits(task.getRepoId(), memoryQuery, 3);
+            if (diagnosis != null && diagnosis.impactedFiles() != null) {
+                for (String file : diagnosis.impactedFiles()) {
+                    List<GitCochangeItemResult> items = codeRetrievalService.getGitCochange(task.getRepoId(), file, 5);
+                    if (!items.isEmpty()) {
+                        cochangeHints.put(file, items);
+                    }
                 }
             }
         }

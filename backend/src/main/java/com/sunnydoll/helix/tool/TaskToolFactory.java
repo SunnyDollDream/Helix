@@ -63,6 +63,20 @@ public class TaskToolFactory {
     }
 
     /**
+     * 为 {@code BASELINE_LLM} 基线对比实验装配最小文件工具集（仅含基础文件读/搜/写与 Diff，不含任何 AST/向量/Git 演进检索工具）。
+     *
+     * @param execContext   当前任务执行上下文
+     * @param workspaceRoot 任务隔离工作区根目录
+     * @return 已套用审计装饰器的最小文件工具回调数组
+     */
+    public ToolCallback[] buildMinimalFileOnlyTools(AgentExecutionContext execContext, Path workspaceRoot) {
+        TaskWorkspaceTools.MinimalFileReadTools minimalRead = new TaskWorkspaceTools.MinimalFileReadTools(workspaceRoot);
+        TaskWorkspaceTools.CoderWriteWorkspaceTools writeTools = new TaskWorkspaceTools.CoderWriteWorkspaceTools(
+                execContext.getTaskId(), workspaceRoot, gitRepoStorage, eventBroadcaster);
+        return wrapWithAudit(ToolCallbacks.from(minimalRead, writeTools), execContext, "BASELINE_CODER");
+    }
+
+    /**
      * 为原生工具回调数组统一包裹 {@link AuditedToolCallback} 审计与 SSE 推送装饰器。
      *
      * @param rawCallbacks 原生 Spring AI 工具回调数组

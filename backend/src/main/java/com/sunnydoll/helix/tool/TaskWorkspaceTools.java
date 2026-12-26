@@ -42,6 +42,67 @@ public final class TaskWorkspaceTools {
     }
 
     /**
+     * 最小文件只读工具集（仅暴露 {@code list_files} / {@code read_file} / {@code search_code}，不含 AST、向量与 Git 演进检索，
+     * 专供基准对比实验 {@code BASELINE_LLM} 使用）。
+     */
+    public static class MinimalFileReadTools {
+
+        /** 当前任务隔离工作区根目录 */
+        private final Path workspaceRoot;
+
+        /**
+         * 构造仅含基础文件读写/浏览能力的基线只读工具实例。
+         *
+         * @param workspaceRoot 任务工作区根目录
+         */
+        public MinimalFileReadTools(Path workspaceRoot) {
+            this.workspaceRoot = workspaceRoot.toAbsolutePath().normalize();
+        }
+
+        /**
+         * 列出任务工作区内指定子目录下的源码与配置文件路径清单。
+         *
+         * @param directory 可选相对子目录（留空表示根目录）
+         * @return JSON 格式文件路径清单
+         */
+        @Tool(name = "list_files", description = "列出任务工作区内指定目录（留空为根目录）下的源码与配置文件相对路径清单")
+        public String listFiles(
+                @ToolParam(required = false, description = "相对子目录路径，留空表示仓库根目录") String directory) {
+            return listFilesInternal(workspaceRoot, directory);
+        }
+
+        /**
+         * 按 1-based 行号窗口读取任务工作区内的指定源码文件。
+         *
+         * @param path      文件相对路径
+         * @param startLine 起始行号（默认 1）
+         * @param endLine   结束行号（默认 startLine + 120）
+         * @return JSON 格式带行号代码内容
+         */
+        @Tool(name = "read_file", description = "按行号区间读取任务工作区中的单个文件内容，返回带行号代码")
+        public String readFile(
+                @ToolParam(description = "文件相对路径") String path,
+                @ToolParam(required = false, description = "起始行号（1-based，默认 1）") Integer startLine,
+                @ToolParam(required = false, description = "结束行号（1-based，单次最多读取 250 行）") Integer endLine) {
+            return readFileInternal(workspaceRoot, path, startLine, endLine);
+        }
+
+        /**
+         * 在任务工作区源码中按关键字执行基础文本搜索。
+         *
+         * @param keyword 待检索关键字
+         * @param maxHits 最大返回命中条数（默认 30）
+         * @return JSON 格式命中行列表
+         */
+        @Tool(name = "search_code", description = "在任务工作区源码和配置文件中按关键字全文搜索")
+        public String searchCode(
+                @ToolParam(description = "待检索的关键字或代码片段") String keyword,
+                @ToolParam(required = false, description = "最大命中条数（默认 30）") Integer maxHits) {
+            return searchCodeInternal(workspaceRoot, keyword, maxHits);
+        }
+    }
+
+    /**
      * 只读代码、四维多查询混合检索与 Git 演进溯源工具集（授权给诊断分析 Agent 与实现修复 Agent）。
      */
     public static class ReadOnlyWorkspaceTools {
@@ -87,24 +148,7 @@ public final class TaskWorkspaceTools {
         @Tool(name = "list_files", description = "列出任务工作区内指定目录（留空为根目录）下的源码与配置文件相对路径清单，自动排除 .git 与 target")
         public String listFiles(
                 @ToolParam(required = false, description = "相对子目录路径，例如 src/main/java，留空表示仓库根目录") String directory) {
-            Path base = (directory == null || directory.isBlank())
-                    ? workspaceRoot
-                    : WorkspacePathUtils.resolveSafePath(workspaceRoot, directory);
-            if (!Files.exists(base)) {
-                return JsonUtils.toJsonSafe(Map.of("error", "目录不存在: " + directory));
-            }
-            List<String> paths = new ArrayList<>();
-            try (Stream<Path> stream = Files.walk(base)) {
-                stream.filter(Files::isRegularFile)
-                        .map(p -> workspaceRoot.relativize(p).toString().replace('\\', '/'))
-                        .filter(p -> !isIgnored(p))
-                        .sorted()
-                        .limit(200)
-                        .forEach(paths::add);
-            } catch (IOException ex) {
-                return JsonUtils.toJsonSafe(Map.of("error", "列出文件失败: " + ex.getMessage()));
-            }
-            return JsonUtils.toJsonSafe(Map.of("count", paths.size(), "files", paths));
+            return listFilesInternal(workspaceRoot, directory);
         }
 
         /**
@@ -120,36 +164,7 @@ public final class TaskWorkspaceTools {
                 @ToolParam(description = "文件相对路径，例如 src/main/java/com/demo/OrderServiceImpl.java") String path,
                 @ToolParam(required = false, description = "起始行号（1-based，默认 1）") Integer startLine,
                 @ToolParam(required = false, description = "结束行号（1-based，单次最多读取 250 行）") Integer endLine) {
-            Path target = WorkspacePathUtils.resolveSafePath(workspaceRoot, path);
-            if (!Files.isRegularFile(target)) {
-                return JsonUtils.toJsonSafe(Map.of("error", "文件不存在: " + path));
-            }
-            try {
-                List<String> allLines = Files.readAllLines(target, StandardCharsets.UTF_8);
-                int total = allLines.size();
-                if (total == 0) {
-                    return JsonUtils.toJsonSafe(Map.of("path", path, "totalLines", 0, "content", ""));
-                }
-                int from = Math.max(1, startLine != null ? startLine : 1);
-                int defaultEnd = Math.min(total, from + 120);
-                int to = Math.min(total, endLine != null ? Math.max(from, endLine) : defaultEnd);
-                if (to - from + 1 > MAX_READ_WINDOW_LINES) {
-                    to = from + MAX_READ_WINDOW_LINES - 1;
-                }
-                StringBuilder sb = new StringBuilder();
-                for (int lineNo = from; lineNo <= to; lineNo++) {
-                    sb.append(lineNo).append(": ").append(allLines.get(lineNo - 1)).append('\n');
-                }
-                return JsonUtils.toJsonSafe(Map.of(
-                        "path", workspaceRoot.relativize(target).toString().replace('\\', '/'),
-                        "totalLines", total,
-                        "startLine", from,
-                        "endLine", to,
-                        "content", sb.toString()
-                ));
-            } catch (IOException ex) {
-                return JsonUtils.toJsonSafe(Map.of("error", "读取文件失败: " + ex.getMessage()));
-            }
+            return readFileInternal(workspaceRoot, path, startLine, endLine);
         }
 
         /**
@@ -163,43 +178,7 @@ public final class TaskWorkspaceTools {
         public String searchCode(
                 @ToolParam(description = "待检索的关键字、类名或代码片段") String keyword,
                 @ToolParam(required = false, description = "最大命中条数（默认 30，上限 60）") Integer maxHits) {
-            if (keyword == null || keyword.isBlank()) {
-                return JsonUtils.toJsonSafe(Map.of("hits", List.of()));
-            }
-            String needle = keyword.trim().toLowerCase(Locale.ROOT);
-            int limit = Math.min(Math.max(maxHits != null ? maxHits : 30, 1), 60);
-            List<Map<String, Object>> hits = new ArrayList<>();
-            try (Stream<Path> stream = Files.walk(workspaceRoot)) {
-                List<Path> files = stream.filter(Files::isRegularFile)
-                        .filter(p -> {
-                            String rel = workspaceRoot.relativize(p).toString().replace('\\', '/');
-                            return !isIgnored(rel) && isSearchable(p);
-                        })
-                        .sorted()
-                        .toList();
-                for (Path file : files) {
-                    if (hits.size() >= limit) {
-                        break;
-                    }
-                    String rel = workspaceRoot.relativize(file).toString().replace('\\', '/');
-                    List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
-                    for (int i = 0; i < lines.size(); i++) {
-                        if (lines.get(i).toLowerCase(Locale.ROOT).contains(needle)) {
-                            hits.add(Map.of(
-                                    "filePath", rel,
-                                    "lineNumber", i + 1,
-                                    "line", lines.get(i).trim()
-                            ));
-                            if (hits.size() >= limit) {
-                                break;
-                            }
-                        }
-                    }
-                }
-            } catch (IOException ex) {
-                return JsonUtils.toJsonSafe(Map.of("error", "搜索代码失败: " + ex.getMessage()));
-            }
-            return JsonUtils.toJsonSafe(Map.of("count", hits.size(), "hits", hits));
+            return searchCodeInternal(workspaceRoot, keyword, maxHits);
         }
 
         /**
@@ -598,6 +577,126 @@ public final class TaskWorkspaceTools {
             }
         }
         return false;
+    }
+
+    /**
+     * 共享实现：列出任务工作区指定子目录下的非忽略文件路径清单。
+     *
+     * @param workspaceRoot 任务工作区根目录
+     * @param directory     可选相对子目录
+     * @return JSON 格式文件清单
+     */
+    private static String listFilesInternal(Path workspaceRoot, String directory) {
+        Path base = (directory == null || directory.isBlank())
+                ? workspaceRoot
+                : WorkspacePathUtils.resolveSafePath(workspaceRoot, directory);
+        if (!Files.exists(base)) {
+            return JsonUtils.toJsonSafe(Map.of("error", "目录不存在: " + directory));
+        }
+        // 扫描到的有效工作区相对路径列表
+        List<String> paths = new ArrayList<>();
+        try (Stream<Path> stream = Files.walk(base)) {
+            stream.filter(Files::isRegularFile)
+                    .map(p -> workspaceRoot.relativize(p).toString().replace('\\', '/'))
+                    .filter(p -> !isIgnored(p))
+                    .sorted()
+                    .limit(200)
+                    .forEach(paths::add);
+        } catch (IOException ex) {
+            return JsonUtils.toJsonSafe(Map.of("error", "列出文件失败: " + ex.getMessage()));
+        }
+        return JsonUtils.toJsonSafe(Map.of("count", paths.size(), "files", paths));
+    }
+
+    /**
+     * 共享实现：按 1-based 行号窗口安全读取任务工作区文件并附带行号前缀。
+     *
+     * @param workspaceRoot 任务工作区根目录
+     * @param path          相对文件路径
+     * @param startLine     可选起始行号
+     * @param endLine       可选结束行号
+     * @return JSON 格式代码窗口文本
+     */
+    private static String readFileInternal(Path workspaceRoot, String path, Integer startLine, Integer endLine) {
+        Path target = WorkspacePathUtils.resolveSafePath(workspaceRoot, path);
+        if (!Files.isRegularFile(target)) {
+            return JsonUtils.toJsonSafe(Map.of("error", "文件不存在: " + path));
+        }
+        try {
+            List<String> allLines = Files.readAllLines(target, StandardCharsets.UTF_8);
+            int total = allLines.size();
+            if (total == 0) {
+                return JsonUtils.toJsonSafe(Map.of("path", path, "totalLines", 0, "content", ""));
+            }
+            int from = Math.max(1, startLine != null ? startLine : 1);
+            int defaultEnd = Math.min(total, from + 120);
+            int to = Math.min(total, endLine != null ? Math.max(from, endLine) : defaultEnd);
+            if (to - from + 1 > MAX_READ_WINDOW_LINES) {
+                to = from + MAX_READ_WINDOW_LINES - 1;
+            }
+            StringBuilder sb = new StringBuilder();
+            for (int lineNo = from; lineNo <= to; lineNo++) {
+                sb.append(lineNo).append(": ").append(allLines.get(lineNo - 1)).append('\n');
+            }
+            return JsonUtils.toJsonSafe(Map.of(
+                    "path", workspaceRoot.relativize(target).toString().replace('\\', '/'),
+                    "totalLines", total,
+                    "startLine", from,
+                    "endLine", to,
+                    "content", sb.toString()
+            ));
+        } catch (IOException ex) {
+            return JsonUtils.toJsonSafe(Map.of("error", "读取文件失败: " + ex.getMessage()));
+        }
+    }
+
+    /**
+     * 共享实现：在任务工作区全部可检索源码中执行大小写不敏感关键字搜索。
+     *
+     * @param workspaceRoot 任务工作区根目录
+     * @param keyword       检索关键字
+     * @param maxHits       最大命中行数
+     * @return JSON 格式命中行列表
+     */
+    private static String searchCodeInternal(Path workspaceRoot, String keyword, Integer maxHits) {
+        if (keyword == null || keyword.isBlank()) {
+            return JsonUtils.toJsonSafe(Map.of("hits", List.of()));
+        }
+        String needle = keyword.trim().toLowerCase(Locale.ROOT);
+        int limit = Math.min(Math.max(maxHits != null ? maxHits : 30, 1), 60);
+        // 收集到的关键字命中行记录列表
+        List<Map<String, Object>> hits = new ArrayList<>();
+        try (Stream<Path> stream = Files.walk(workspaceRoot)) {
+            List<Path> files = stream.filter(Files::isRegularFile)
+                    .filter(p -> {
+                        String rel = workspaceRoot.relativize(p).toString().replace('\\', '/');
+                        return !isIgnored(rel) && isSearchable(p);
+                    })
+                    .sorted()
+                    .toList();
+            for (Path file : files) {
+                if (hits.size() >= limit) {
+                    break;
+                }
+                String rel = workspaceRoot.relativize(file).toString().replace('\\', '/');
+                List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
+                for (int i = 0; i < lines.size(); i++) {
+                    if (lines.get(i).toLowerCase(Locale.ROOT).contains(needle)) {
+                        hits.add(Map.of(
+                                "filePath", rel,
+                                "lineNumber", i + 1,
+                                "line", lines.get(i).trim()
+                        ));
+                        if (hits.size() >= limit) {
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (IOException ex) {
+            return JsonUtils.toJsonSafe(Map.of("error", "搜索代码失败: " + ex.getMessage()));
+        }
+        return JsonUtils.toJsonSafe(Map.of("count", hits.size(), "hits", hits));
     }
 
     /**

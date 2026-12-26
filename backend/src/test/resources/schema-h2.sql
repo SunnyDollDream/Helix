@@ -1,3 +1,5 @@
+DROP TABLE IF EXISTS eval_case_result;
+DROP TABLE IF EXISTS eval_run;
 DROP TABLE IF EXISTS task_patch_snapshot;
 DROP TABLE IF EXISTS tool_invocation_log;
 DROP TABLE IF EXISTS agent_execution_trace;
@@ -252,4 +254,34 @@ CREATE TABLE activity_log (
     summary            VARCHAR(512) NOT NULL,
     detail_json        CLOB         NULL,
     created_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE eval_run (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    name               VARCHAR(128) NOT NULL,
+    dataset_path       VARCHAR(255) NOT NULL,
+    experiment_mode    VARCHAR(32)  NOT NULL,
+    model_preset       VARCHAR(32)  NOT NULL DEFAULT 'PRO',
+    status             VARCHAR(32)  NOT NULL DEFAULT 'RUNNING',
+    total_cases        INT          NOT NULL DEFAULT 0,
+    completed_cases    INT          NOT NULL DEFAULT 0,
+    summary_json       CLOB         NULL,
+    triggered_by       BIGINT       NOT NULL,
+    started_at         DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at        DATETIME     NULL
+);
+
+CREATE TABLE eval_case_result (
+    id                 BIGINT PRIMARY KEY AUTO_INCREMENT,
+    eval_run_id        BIGINT       NOT NULL,
+    case_id            VARCHAR(64)  NOT NULL,
+    task_id            BIGINT       NULL,
+    file_hit_top5      TINYINT(1)   NOT NULL DEFAULT 0,
+    compile_passed     TINYINT(1)   NOT NULL DEFAULT 0,
+    tests_passed       TINYINT(1)   NOT NULL DEFAULT 0,
+    task_completed     TINYINT(1)   NOT NULL DEFAULT 0,
+    repair_rounds      INT          NOT NULL DEFAULT 0,
+    total_tokens       BIGINT       NOT NULL DEFAULT 0,
+    duration_ms        BIGINT       NOT NULL DEFAULT 0,
+    detail_json        CLOB         NULL
 );

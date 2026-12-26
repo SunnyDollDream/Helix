@@ -55,7 +55,7 @@ public class ReviewerAgent {
     private final TaskEventBroadcaster eventBroadcaster;
 
     /**
-     * 对通过沙箱验证的最终补丁执行独立代码审查。
+     * 对通过沙箱验证的最终补丁执行独立代码审查（默认启用 Git 共变遗漏核查提示）。
      *
      * @param task         维护任务实体
      * @param finalDiff    最终 Unified Git Diff
@@ -69,6 +69,26 @@ public class ReviewerAgent {
                                    List<String> changedFiles,
                                    VerificationReport verification,
                                    AgentExecutionContext execContext) {
+        return review(task, finalDiff, changedFiles, verification, execContext, true);
+    }
+
+    /**
+     * 对通过沙箱验证的最终补丁执行独立代码审查，支持在消融实验中显式开关 Git 共变遗漏提示。
+     *
+     * @param task               维护任务实体
+     * @param finalDiff          最终 Unified Git Diff
+     * @param changedFiles       最终变更文件路径列表
+     * @param verification       沙箱验证通过报告
+     * @param execContext        任务执行上下文
+     * @param enableGitEvolution 是否启用 Git 共变遗漏核查提示
+     * @return 独立代码审查报告 {@link CodeReviewReport}
+     */
+    public CodeReviewReport review(MaintenanceTask task,
+                                   String finalDiff,
+                                   List<String> changedFiles,
+                                   VerificationReport verification,
+                                   AgentExecutionContext execContext,
+                                   boolean enableGitEvolution) {
         execContext.setCurrentRole("REVIEWER");
         eventBroadcaster.publish(task.getId(), "AGENT_STARTED", Map.of(
                 "taskId", task.getId(),
@@ -78,7 +98,9 @@ public class ReviewerAgent {
         ));
 
         // 确定性计算本次实际修改文件相对于 Git 历史高频共变表的潜在遗漏文件清单
-        List<String> deterministicCochangeAlerts = collectCochangeOmissionHints(task.getRepoId(), changedFiles);
+        List<String> deterministicCochangeAlerts = enableGitEvolution
+                ? collectCochangeOmissionHints(task.getRepoId(), changedFiles)
+                : List.of();
 
         String systemPrompt = PromptTemplateLoader.load("reviewer-agent.md", FALLBACK_PROMPT) + OUTPUT_SCHEMA_SUFFIX;
         String baseUserPrompt = buildUserPrompt(task, finalDiff, changedFiles, verification, deterministicCochangeAlerts);

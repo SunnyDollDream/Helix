@@ -2,6 +2,7 @@ package com.sunnydoll.helix.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.sunnydoll.helix.agent.TaskOrchestrator;
+import com.sunnydoll.helix.config.HelixProperties;
 import com.sunnydoll.helix.config.ModelRouter;
 import com.sunnydoll.helix.exception.HelixBaseException;
 import com.sunnydoll.helix.mapper.*;
@@ -11,12 +12,15 @@ import com.sunnydoll.helix.pojo.domain.contract.FixPlan;
 import com.sunnydoll.helix.pojo.domain.contract.VerificationReport;
 import com.sunnydoll.helix.pojo.domain.po.*;
 import com.sunnydoll.helix.pojo.model.request.task.ConfirmTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.CreatePrRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskCommentRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.ResolveConflictRequest;
 import com.sunnydoll.helix.pojo.model.request.task.RunIssueTaskRequest;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.issue.IssueCommentResult;
 import com.sunnydoll.helix.pojo.model.result.task.*;
+import com.sunnydoll.helix.pojo.model.resultEnum.RepoPlatformEnum;
 import com.sunnydoll.helix.pojo.model.resultEnum.ResultEnum;
 import com.sunnydoll.helix.pojo.model.resultEnum.TaskStatusEnum;
 import com.sunnydoll.helix.pojo.model.resultEnum.TaskTypeEnum;
@@ -25,10 +29,15 @@ import com.sunnydoll.helix.storage.GitRepoStorage;
 import com.sunnydoll.helix.util.JsonUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import tools.jackson.core.type.TypeReference;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -50,6 +59,8 @@ public class TaskServiceImpl implements TaskService {
             TaskStatusEnum.FAILED.name(),
             TaskStatusEnum.CANCELLED.name()
     );
+    /** 构造冲突消解双边意图时，己方源任务补丁 Diff 摘要的最大字符上限 */
+    private static final int MAX_CONFLICT_OURS_DIFF_CHARS = 4000;
 
     private final MaintenanceTaskMapper taskMapper;
     private final CodeRepositoryMapper repoMapper;
@@ -65,6 +76,8 @@ public class TaskServiceImpl implements TaskService {
     private final ActivityService activityService;
     private final TaskEventBroadcaster eventBroadcaster;
     private final TaskOrchestrator taskOrchestrator;
+    private final GitHubPullRequestClient gitHubPullRequestClient;
+    private final HelixProperties helixProperties;
 
     /**
      * 手动发起一条维护任务：校验额度 -> 插入任务 -> 读锁克隆隔离工作区与任务分支 -> 异步启动状态机。
@@ -318,8 +331,8 @@ public class TaskServiceImpl implements TaskService {
     public CommonResult<TaskDiffResult> getTaskDiff(Long taskId) {
         MaintenanceTask task = requireTask(taskId);
         Path workspaceDir = gitRepoStorage.resolveTaskWorkspaceDir(task.getWorkspaceRelPath());
-        String diff = gitRepoStorage.computeWorkingDiff(workspaceDir);
-        List<String> files = gitRepoStorage.listChangedFiles(workspaceDir);
+        String diff = gitRepoStorage.computeTaskNetDiff(workspaceDir, task.getBaseBranch());
+        List<String> files = gitRepoStorage.listTaskNetChangedFiles(workspaceDir, task.getBaseBranch());
         if ((diff == null || diff.isBlank()) && task.getFinalDiff() != null && !task.getFinalDiff().isBlank()) {
             diff = task.getFinalDiff();
         }
@@ -495,6 +508,327 @@ public class TaskServiceImpl implements TaskService {
         MaintenanceTask task = requireTask(taskId);
         boolean terminal = TERMINAL_STATUSES.contains(task.getStatus());
         return eventBroadcaster.subscribe(taskId, afterEventId, terminal);
+    }
+
+    /**
+     * 推送前基线合并预检与自动重验（Merge-and-Reverify）：
+     * 同步最新远端基线并在任务隔离工作区执行三方合并；无新提交返回 {@code CLEAN}，无冲突自动合入后触发沙箱全量回归重验，
+     * 存在代码冲突时立即中止回滚并抛出 {@code C0410}（附带冲突文件列表与最新基线 Commit）。
+     *
+     * @param operatorId 操作人 ID（仅限发起人或 ADMIN）
+     * @param taskId     维护任务 ID
+     * @return 合并预检与重验结果响应
+     */
+    @Override
+    public CommonResult<MergeCheckResult> checkMerge(Long operatorId, Long taskId) {
+        MaintenanceTask task = requireTask(taskId);
+        assertTaskOperatorPermission(operatorId, task);
+        assertDeliverableCodeTask(task, true);
+        CodeRepository repo = requireRepo(task.getRepoId());
+        Path workspaceDir = requireTaskWorkspaceExists(task);
+
+        // 先尝试同步镜像仓库（对 GITHUB 仓库拉取远端 origin，对 LOCAL_DEMO 返回当前镜像 HEAD）
+        syncMirrorAndUpdateRepoHash(repo, task.getBaseBranch());
+
+        GitRepoStorage.BaselineMergeOutcome outcome = gitRepoStorage.inspectAndTryMergeBaseline(
+                repo.getId(), workspaceDir, task.getBaseBranch(), buildDefaultCommitMessage(task));
+
+        if ("CONFLICT".equals(outcome.outcomeType())) {
+            activityService.record(operatorId, "CHECK_MERGE_CONFLICT", repo.getId(), taskId, task.getIssueNumber(),
+                    "任务 #" + taskId + " 推送前合并预检检测到 " + outcome.conflictFiles().size() + " 个冲突文件",
+                    Map.of("conflictFiles", outcome.conflictFiles(), "latestBaseCommit", outcome.latestBaseCommit()));
+            throw new HelixBaseException(
+                    ResultEnum.MERGE_CONFLICT,
+                    "检测到与最新远端基线存在 " + outcome.conflictFiles().size() + " 个文件合并冲突，可一键发起 AI 智能冲突消解任务或创建 Draft PR",
+                    Map.of(
+                            "conflictFiles", outcome.conflictFiles(),
+                            "latestBaseCommit", outcome.latestBaseCommit(),
+                            "baseBranch", task.getBaseBranch(),
+                            "taskId", taskId
+                    )
+            );
+        }
+
+        if ("CLEAN".equals(outcome.outcomeType())) {
+            activityService.record(operatorId, "CHECK_MERGE", repo.getId(), taskId, task.getIssueNumber(),
+                    "任务 #" + taskId + " 基线合并预检通过（远端基线无新提交）",
+                    Map.of("status", "CLEAN", "latestBaseCommit", outcome.latestBaseCommit()));
+            return CommonResult.success(new MergeCheckResult(
+                    taskId, "CLEAN", false, outcome.latestBaseCommit(), outcome.currentHeadCommit(),
+                    false, false, null, List.of(),
+                    "远端基线分支无新提交，可直接推送隔离分支并创建 Pull Request"));
+        }
+
+        // 基线已推进且无冲突合入：触发 Docker 沙箱全量回归重验（Merge-and-Reverify）
+        VerificationReport reverifyReport = executeMergeReverification(task, workspaceDir);
+        boolean passed = reverifyReport.allPassed();
+        String status = passed ? "MERGED_AND_VERIFIED" : "MERGED_TEST_FAILED";
+        String msg = passed
+                ? "已自动合入最新基线并通过 Docker 沙箱全量回归重验，可安全推送建 PR"
+                : "已自动合入最新基线，但组合后的沙箱全量回归测试未通过，任务已标记为需人工复核";
+
+        activityService.record(operatorId, "CHECK_MERGE", repo.getId(), taskId, task.getIssueNumber(),
+                "任务 #" + taskId + " 合入最新基线并完成沙箱重验（" + status + "）",
+                Map.of("status", status, "testsRun", reverifyReport.testsRun(), "testsFailed", reverifyReport.testsFailed()));
+
+        return CommonResult.success(new MergeCheckResult(
+                taskId, status, true, outcome.latestBaseCommit(), outcome.currentHeadCommit(),
+                true, passed, reverifyReport, List.of(), msg));
+    }
+
+    /**
+     * 基于合并冲突创建 {@code CONFLICT_RESOLVE} 关联子任务（关联 {@code parent_task_id}），保留源任务隔离工作区与补丁，
+     * 在新子任务工作区执行 {@code git merge --no-commit} 保留冲突标记并组装双边提交意图后启动完整多 Agent 流水线。
+     *
+     * @param operatorId 操作人 ID（仅限源任务发起人或 ADMIN）
+     * @param taskId     源维护任务 ID
+     * @param request    可选冲突消解参数（可指定模型预设）
+     * @return 新建冲突消解子任务详情响应
+     */
+    @Override
+    public CommonResult<TaskDetailResult> resolveConflict(Long operatorId, Long taskId, ResolveConflictRequest request) {
+        MaintenanceTask sourceTask = requireTask(taskId);
+        assertTaskOperatorPermission(operatorId, sourceTask);
+        assertDeliverableCodeTask(sourceTask, true);
+
+        SysUser operator = requireUser(operatorId);
+        quotaService.assertQuotaAvailable(operator);
+        CodeRepository repo = requireRepo(sourceTask.getRepoId());
+        Path sourceWorkspaceDir = requireTaskWorkspaceExists(sourceTask);
+
+        // 先同步基础镜像获取最新基线，再基于镜像 + 源任务分支初始化双边冲突工作区
+        syncMirrorAndUpdateRepoHash(repo, sourceTask.getBaseBranch());
+
+        String preset = resolveModelPreset(
+                request != null && request.modelPreset() != null && !request.modelPreset().isBlank()
+                        ? request.modelPreset()
+                        : sourceTask.getModelPreset());
+        int defaultRounds = settingsService.getIntValue(SettingsServiceImpl.KEY_DEFAULT_MAX_REPAIR_ROUNDS, 3);
+        String childTitle = "[冲突消解 #" + sourceTask.getId() + "] " + sourceTask.getTitle();
+        if (childTitle.length() > 255) {
+            childTitle = childTitle.substring(0, 255);
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        MaintenanceTask childTask = new MaintenanceTask();
+        childTask.setRepoId(repo.getId());
+        childTask.setParentTaskId(sourceTask.getId());
+        childTask.setTitle(childTitle);
+        childTask.setTaskType(TaskTypeEnum.CONFLICT_RESOLVE.name());
+        childTask.setDescription("正在初始化双边冲突上下文...");
+        childTask.setIssueNumber(sourceTask.getIssueNumber());
+        childTask.setIssueUrl(sourceTask.getIssueUrl());
+        childTask.setBaseBranch(sourceTask.getBaseBranch());
+        childTask.setTaskBranch("agent/conflict-pending");
+        childTask.setWorkspaceRelPath("task-conflict-pending");
+        childTask.setModelPreset(preset);
+        // 冲突消解涉及双边业务取舍，强制开启修改前人工确认（且 RiskGateEvaluator 亦默认判 HIGH）
+        childTask.setRequireApproval(true);
+        childTask.setMaxRepairRounds(defaultRounds);
+        childTask.setCurrentRound(0);
+        childTask.setStatus(TaskStatusEnum.CREATED.name());
+        childTask.setTotalPromptTokens(0L);
+        childTask.setTotalCompletionTokens(0L);
+        childTask.setTotalTokens(0L);
+        childTask.setLlmCallCount(0);
+        childTask.setDurationMs(0L);
+        childTask.setCreatedBy(operator.getId());
+        childTask.setCreatedAt(now);
+        childTask.setUpdatedAt(now);
+        taskMapper.insert(childTask);
+
+        String childBranch = (sourceTask.getIssueNumber() != null)
+                ? String.format("agent/issue-%d-conflict-task-%d", sourceTask.getIssueNumber(), childTask.getId())
+                : String.format("agent/conflict-task-%d", childTask.getId());
+        String childWorkspaceRel = "task-" + childTask.getId();
+
+        GitRepoStorage.ConflictWorkspaceInitResult initResult;
+        try {
+            initResult = gitRepoStorage.createConflictResolveWorkspace(
+                    repo.getId(),
+                    Path.of(repo.getLocalBasePath()),
+                    sourceWorkspaceDir,
+                    sourceTask.getBaseBranch(),
+                    childBranch,
+                    childWorkspaceRel,
+                    buildDefaultCommitMessage(sourceTask));
+        } catch (RuntimeException ex) {
+            // 若实际无冲突或初始化失败，补偿清理预插的子任务主表记录，避免残留无效任务
+            taskMapper.deleteById(childTask.getId());
+            throw ex;
+        }
+
+        String oursDiff = gitRepoStorage.computeTaskNetDiff(sourceWorkspaceDir, sourceTask.getBaseBranch());
+        if ((oursDiff == null || oursDiff.isBlank()) && sourceTask.getFinalDiff() != null) {
+            oursDiff = sourceTask.getFinalDiff();
+        }
+        String bilateralDesc = assembleBilateralConflictDescription(sourceTask, initResult, oursDiff);
+
+        childTask.setTaskBranch(childBranch);
+        childTask.setWorkspaceRelPath(childWorkspaceRel);
+        childTask.setDescription(bilateralDesc);
+        childTask.setUpdatedAt(LocalDateTime.now());
+        taskMapper.updateById(childTask);
+
+        eventBroadcaster.publish(childTask.getId(), "STATE_CHANGED", Map.of(
+                "taskId", childTask.getId(),
+                "status", TaskStatusEnum.CREATED.name(),
+                "parentTaskId", sourceTask.getId(),
+                "taskBranch", childBranch,
+                "conflictFiles", initResult.conflictFiles(),
+                "message", "已创建 AI 冲突消解子任务并保留冲突标记，涉及 " + initResult.conflictFiles().size() + " 个冲突文件"
+        ));
+
+        activityService.record(operatorId, "RESOLVE_CONFLICT", repo.getId(), childTask.getId(), sourceTask.getIssueNumber(),
+                "针对源任务 #" + sourceTask.getId() + " 发起 AI 智能冲突消解子任务 #" + childTask.getId(),
+                Map.of("parentTaskId", sourceTask.getId(), "conflictFiles", initResult.conflictFiles()));
+
+        taskOrchestrator.submitNewTask(childTask.getId());
+        return CommonResult.success(toDetail(childTask, repo));
+    }
+
+    /**
+     * 校验权限与凭证，执行冲突/残留标记防线与基线预检，推送隔离分支并调用平台 API 创建 Pull Request。
+     *
+     * @param operatorId 操作人 ID（仅限任务发起人或 ADMIN）
+     * @param taskId     维护任务 ID
+     * @param request    可选建 PR 请求参数
+     * @return 创建成功的 Pull Request 元数据响应
+     */
+    @Override
+    public CommonResult<CreatePrResult> createPullRequest(Long operatorId, Long taskId, CreatePrRequest request) {
+        MaintenanceTask task = requireTask(taskId);
+        assertTaskOperatorPermission(operatorId, task);
+
+        boolean allowConflictDraft = request != null && Boolean.TRUE.equals(request.allowConflictDraft());
+        boolean draft = allowConflictDraft || (request != null && Boolean.TRUE.equals(request.draft()));
+        assertDeliverableCodeTask(task, draft);
+
+        if (task.getPrUrl() != null && !task.getPrUrl().isBlank()) {
+            throw new HelixBaseException(ResultEnum.CONFLICT, "该任务已创建 Pull Request：" + task.getPrUrl());
+        }
+
+        CodeRepository repo = requireRepo(task.getRepoId());
+        if (RepoPlatformEnum.LOCAL_DEMO.name().equalsIgnoreCase(repo.getPlatformType())) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM,
+                    "内置离线演示靶场不支持远端推送建 PR，请使用『下载 .patch 补丁』或『复制标准 PR Markdown』兜底交付");
+        }
+        String pat = settingsService.getEffectiveGithubPat();
+        if (pat == null || pat.isBlank()) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM,
+                    "未配置具备写权限的 GitHub PAT，请联系管理员在系统设置中配置，或使用『下载 .patch 补丁』兜底交付");
+        }
+
+        Path workspaceDir = requireTaskWorkspaceExists(task);
+        List<String> residualMarkers = gitRepoStorage.findResidualConflictMarkerFiles(workspaceDir);
+        if (!residualMarkers.isEmpty()) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM,
+                    "工作区存在未清除的 Git 冲突标记，禁止推送：" + String.join(", ", residualMarkers));
+        }
+
+        PrMarkdownResult markdown = buildPrMarkdownResult(task, repo);
+        String commitMessage = (request != null && request.commitMessage() != null && !request.commitMessage().isBlank())
+                ? request.commitMessage().trim()
+                : markdown.suggestedCommitMessage();
+        String prTitle = (request != null && request.title() != null && !request.title().isBlank())
+                ? request.title().trim()
+                : markdown.suggestedTitle();
+
+        String commitHash = gitRepoStorage.commitTaskWorkingChangesIfNeeded(workspaceDir, commitMessage);
+
+        // 非冲突草稿模式：推送前必须确认与最新远端基线兼容，若基线推进则先合并并完成沙箱回归重验
+        if (!allowConflictDraft) {
+            syncMirrorAndUpdateRepoHash(repo, task.getBaseBranch());
+            GitRepoStorage.BaselineMergeOutcome mergeOutcome = gitRepoStorage.inspectAndTryMergeBaseline(
+                    repo.getId(), workspaceDir, task.getBaseBranch(), commitMessage);
+            if ("CONFLICT".equals(mergeOutcome.outcomeType())) {
+                throw new HelixBaseException(
+                        ResultEnum.MERGE_CONFLICT,
+                        "推送前检测到与最新远端基线存在合并冲突，请先发起 AI 智能冲突消解或选择 allowConflictDraft=true 创建草稿 PR",
+                        Map.of(
+                                "conflictFiles", mergeOutcome.conflictFiles(),
+                                "latestBaseCommit", mergeOutcome.latestBaseCommit(),
+                                "baseBranch", task.getBaseBranch(),
+                                "taskId", taskId
+                        )
+                );
+            }
+            commitHash = mergeOutcome.currentHeadCommit();
+            if ("MERGED_CLEANLY".equals(mergeOutcome.outcomeType())) {
+                VerificationReport reverify = executeMergeReverification(task, workspaceDir);
+                if (!reverify.allPassed()) {
+                    throw new HelixBaseException(ResultEnum.FAILURE,
+                            "合入最新基线后沙箱全量回归测试未通过，已自动中止推送与创建 PR");
+                }
+            }
+        }
+
+        // 推送隔离任务分支至远端（严禁直推主分支）
+        gitRepoStorage.pushTaskBranch(workspaceDir, repo.getRepoUrl(), task.getTaskBranch(), pat);
+
+        // 调用 GitHub API 创建正式或 Draft Pull Request
+        GitHubPullRequestClient.CreatedPullRequest createdPr = gitHubPullRequestClient.createPullRequest(
+                repo, pat, prTitle, task.getTaskBranch(), task.getBaseBranch(), markdown.markdownBody(), draft);
+
+        task.setPrUrl(createdPr.prUrl());
+        task.setPrNumber(createdPr.prNumber());
+        task.setUpdatedAt(LocalDateTime.now());
+        taskMapper.updateById(task);
+
+        activityService.record(operatorId, "CREATE_PR", repo.getId(), taskId, task.getIssueNumber(),
+                "为任务 #" + taskId + " 推送分支 " + task.getTaskBranch() + " 并创建 "
+                        + (draft ? "Draft PR #" : "PR #") + createdPr.prNumber(),
+                Map.of("prNumber", createdPr.prNumber(), "prUrl", createdPr.prUrl(), "draft", draft));
+
+        return CommonResult.success(new CreatePrResult(
+                taskId, task.getTaskBranch(), task.getBaseBranch(), commitHash,
+                createdPr.prUrl(), createdPr.prNumber(), draft));
+    }
+
+    /**
+     * 导出任务的标准 Unified {@code .patch} 补丁文件字节流（供离线靶场或无远端写权限时兜底交付）。
+     *
+     * @param operatorId 操作人 ID（仅限任务发起人或 ADMIN）
+     * @param taskId     维护任务 ID
+     * @return {@code application/octet-stream} 补丁下载响应
+     */
+    @Override
+    public ResponseEntity<byte[]> exportPatch(Long operatorId, Long taskId) {
+        MaintenanceTask task = requireTask(taskId);
+        assertTaskOperatorPermission(operatorId, task);
+
+        Path workspaceDir = gitRepoStorage.resolveTaskWorkspaceDir(task.getWorkspaceRelPath());
+        String diff = Files.isDirectory(workspaceDir)
+                ? gitRepoStorage.computeTaskNetDiff(workspaceDir, task.getBaseBranch())
+                : "";
+        if ((diff == null || diff.isBlank()) && task.getFinalDiff() != null) {
+            diff = task.getFinalDiff();
+        }
+        if (diff == null || diff.isBlank()) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM, "当前任务无可导出的代码变更补丁");
+        }
+
+        activityService.record(operatorId, "EXPORT_PATCH", task.getRepoId(), taskId, task.getIssueNumber(),
+                "导出任务 #" + taskId + " 的 .patch 补丁文件", Map.of("bytes", diff.getBytes(StandardCharsets.UTF_8).length));
+
+        byte[] bytes = diff.getBytes(StandardCharsets.UTF_8);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"helix-task-" + taskId + ".patch\"")
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .body(bytes);
+    }
+
+    /**
+     * 生成与自动建 PR 同款的标准 Pull Request Markdown 描述文本及建议 Conventional Commit 文案。
+     *
+     * @param taskId 维护任务 ID
+     * @return PR Markdown 交付文案响应
+     */
+    @Override
+    public CommonResult<PrMarkdownResult> getPrMarkdown(Long taskId) {
+        MaintenanceTask task = requireTask(taskId);
+        CodeRepository repo = repoMapper.selectById(task.getRepoId());
+        return CommonResult.success(buildPrMarkdownResult(task, repo));
     }
 
     /**
@@ -801,5 +1135,292 @@ public class TaskServiceImpl implements TaskService {
         } catch (Exception ex) {
             return null;
         }
+    }
+
+    /**
+     * 校验目标任务是否为具备代码变更的可交付任务（排除 {@code DIAGNOSE_ONLY} 及未终结的运行中任务）。
+     *
+     * @param task                维护任务实体
+     * @param allowHumanReviewSt  是否允许处于 {@code NEED_HUMAN_REVIEW} 状态的任务执行操作
+     */
+    private void assertDeliverableCodeTask(MaintenanceTask task, boolean allowHumanReviewSt) {
+        if (TaskTypeEnum.DIAGNOSE_ONLY.name().equals(task.getTaskType())) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM, "仅根因定位任务（DIAGNOSE_ONLY）不含代码修改，不支持合并预检或建 PR");
+        }
+        boolean completed = TaskStatusEnum.COMPLETED.name().equals(task.getStatus());
+        boolean humanReview = allowHumanReviewSt && TaskStatusEnum.NEED_HUMAN_REVIEW.name().equals(task.getStatus());
+        if (!completed && !humanReview) {
+            throw new HelixBaseException(ResultEnum.INVALID_PARAM,
+                    "当前任务状态（" + task.getStatus() + "）不允许执行此交付操作，请待任务完成后重试");
+        }
+    }
+
+    /**
+     * 校验并返回任务隔离工作区目录路径，若工作区已被清理不存在则抛出 {@code NOT_FOUND}。
+     *
+     * @param task 维护任务实体
+     * @return 存在的隔离工作区目录路径
+     */
+    private Path requireTaskWorkspaceExists(MaintenanceTask task) {
+        Path workspaceDir = gitRepoStorage.resolveTaskWorkspaceDir(task.getWorkspaceRelPath());
+        if (!Files.isDirectory(workspaceDir)) {
+            throw new HelixBaseException(ResultEnum.NOT_FOUND, "任务隔离工作区不存在或已被回收: " + task.getWorkspaceRelPath());
+        }
+        return workspaceDir;
+    }
+
+    /**
+     * 同步仓库基础镜像至最新远端基线（对无 origin 的离线靶场直接读取镜像 HEAD），并在基线推进时更新仓库表 {@code lastCommitHash}。
+     *
+     * @param repo       代码仓库实体
+     * @param baseBranch 目标基线分支名
+     */
+    private void syncMirrorAndUpdateRepoHash(CodeRepository repo, String baseBranch) {
+        String latestHash = gitRepoStorage.syncRemoteMirror(
+                repo.getId(),
+                Path.of(repo.getLocalBasePath()),
+                baseBranch,
+                settingsService.getEffectiveGithubPat());
+        if (latestHash != null && !latestHash.isBlank() && !latestHash.equals(repo.getLastCommitHash())) {
+            repo.setLastCommitHash(latestHash);
+            repo.setUpdatedAt(LocalDateTime.now());
+            repoMapper.updateById(repo);
+        }
+    }
+
+    /**
+     * 合入最新远端基线后执行 Docker 沙箱全量回归重验（Merge-and-Reverify），更新任务净 Diff 并持久化重验快照。
+     *
+     * @param task         维护任务实体
+     * @param workspaceDir 任务工作区根目录
+     * @return 沙箱全量回归验证报告
+     */
+    private VerificationReport executeMergeReverification(MaintenanceTask task, Path workspaceDir) {
+        VerificationReport report = taskOrchestrator.getEffectiveSandboxExecutor()
+                .runVerification(task.getId(), task.getWorkspaceRelPath(), workspaceDir, null);
+
+        String netDiff = gitRepoStorage.computeTaskNetDiff(workspaceDir, task.getBaseBranch());
+        List<String> netFiles = gitRepoStorage.listTaskNetChangedFiles(workspaceDir, task.getBaseBranch());
+        int nextRound = (task.getCurrentRound() != null ? task.getCurrentRound() : 0) + 1;
+
+        TaskPatchSnapshot snapshot = new TaskPatchSnapshot();
+        snapshot.setTaskId(task.getId());
+        snapshot.setRoundNo(nextRound);
+        snapshot.setDiffContent(netDiff);
+        snapshot.setChangedFilesJson(JsonUtils.toJsonSafe(netFiles));
+        snapshot.setCompilePassed(report.compilePassed());
+        snapshot.setTestsRun(report.testsRun());
+        snapshot.setTestsPassed(report.testsPassed());
+        snapshot.setTestsFailed(report.testsFailed());
+        snapshot.setTestReportJson(JsonUtils.toJsonSafe(report));
+        snapshot.setSandboxLogTail(report.logTail());
+        snapshot.setCreatedAt(LocalDateTime.now());
+        snapshotMapper.insert(snapshot);
+
+        task.setCurrentRound(nextRound);
+        task.setFinalDiff(netDiff);
+        if (!report.allPassed()) {
+            task.setStatus(TaskStatusEnum.NEED_HUMAN_REVIEW.name());
+            task.setErrorMessage("合入最新基线后沙箱全量回归测试未通过（失败用例数：" + report.testsFailed() + "），请人工复核");
+        }
+        task.setUpdatedAt(LocalDateTime.now());
+        taskMapper.updateById(task);
+        return report;
+    }
+
+    /**
+     * 组装 {@code CONFLICT_RESOLVE} 冲突消解子任务的双边意图任务描述（含冲突文件、己方源任务意图与 Diff、远端基线领先提交意图及消解红线）。
+     *
+     * @param sourceTask 源维护任务实体
+     * @param initResult 冲突工作区初始化结果
+     * @param oursDiff   己方源任务净 Unified Diff
+     * @return 结构化双边意图任务描述文本
+     */
+    private String assembleBilateralConflictDescription(MaintenanceTask sourceTask,
+                                                        GitRepoStorage.ConflictWorkspaceInitResult initResult,
+                                                        String oursDiff) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("## 1. 多分支合并冲突概览\n")
+                .append("- 源任务 ID：#").append(sourceTask.getId()).append("（").append(sourceTask.getTitle()).append("）\n")
+                .append("- 目标基线分支：`origin/").append(sourceTask.getBaseBranch()).append("`（最新提交 `")
+                .append(abbreviateSha(initResult.latestBaseCommit())).append("`）\n")
+                .append("- 冲突文件清单（已在工作区保留标准冲突标记 `<<<<<<<` / `=======` / `>>>>>>>`）：\n");
+        for (String file : initResult.conflictFiles()) {
+            sb.append("  - `").append(file).append("`\n");
+        }
+
+        sb.append("\n## 2. 己方源任务修改意图（HEAD / Ours）\n")
+                .append(sourceTask.getDescription() != null ? sourceTask.getDescription().trim() : "").append("\n");
+        if (oursDiff != null && !oursDiff.isBlank()) {
+            String trimmedOurs = oursDiff.length() > MAX_CONFLICT_OURS_DIFF_CHARS
+                    ? oursDiff.substring(0, MAX_CONFLICT_OURS_DIFF_CHARS) + "\n...[truncated]"
+                    : oursDiff;
+            sb.append("\n### 己方已验证补丁摘要\n```diff\n").append(trimmedOurs).append("\n```\n");
+        }
+
+        sb.append("\n## 3. 远端基线领先提交意图（origin/").append(sourceTask.getBaseBranch()).append(" / Theirs）\n")
+                .append(initResult.upstreamCommitsContext()).append("\n");
+
+        sb.append("\n## 4. 智能冲突消解硬性要求\n")
+                .append("1. 必须同时保留己方修复/功能意图与远端基线队友提交的业务逻辑，严禁粗暴覆盖丢弃任一方有效代码；\n")
+                .append("2. 使用 `read_file` 与 `replace_code` 彻底消除全部冲突文件中的 `<<<<<<<` / `=======` / `>>>>>>>` 标记；\n")
+                .append("3. 必须通过 JavaParser 语法快检及 Docker 沙箱双边全量回归单测（`mvn -o test`）。\n");
+        return sb.toString();
+    }
+
+    /**
+     * 依据任务类型与标题生成符合 Conventional Commits 规范的默认 Git 提交说明。
+     *
+     * @param task 维护任务实体
+     * @return Conventional Commits 提交说明
+     */
+    private String buildDefaultCommitMessage(MaintenanceTask task) {
+        String prefix;
+        if (TaskTypeEnum.TEST_GEN.name().equals(task.getTaskType())) {
+            prefix = "test";
+        } else if (TaskTypeEnum.CONFLICT_RESOLVE.name().equals(task.getTaskType())) {
+            prefix = "fix(conflict)";
+        } else {
+            prefix = "fix";
+        }
+        String cleanTitle = task.getTitle() != null ? task.getTitle().replaceAll("\\s+", " ").trim() : "resolve maintenance task";
+        if (cleanTitle.length() > 72) {
+            cleanTitle = cleanTitle.substring(0, 72);
+        }
+        String issueSuffix = task.getIssueNumber() != null ? " (#" + task.getIssueNumber() + ")" : " (task #" + task.getId() + ")";
+        return prefix + ": " + cleanTitle + issueSuffix;
+    }
+
+    /**
+     * 组装标准排版的 Pull Request 标题、提交说明与 Markdown 正文（供 {@code create-pr} 与 {@code pr-markdown} 共用）。
+     *
+     * @param task 维护任务实体
+     * @param repo 关联代码仓库实体（可为 null）
+     * @return 标准 PR 交付文案视图
+     */
+    private PrMarkdownResult buildPrMarkdownResult(MaintenanceTask task, CodeRepository repo) {
+        String suggestedCommit = buildDefaultCommitMessage(task);
+        String suggestedTitle = task.getIssueNumber() != null
+                ? String.format("[Helix] %s (#%d)", task.getTitle(), task.getIssueNumber())
+                : String.format("[Helix] %s", task.getTitle());
+
+        DiagnosisReport diagnosis = safeFromJson(task.getDiagnosisJson(), DiagnosisReport.class);
+        FixPlan fixPlan = safeFromJson(task.getFixPlanJson(), FixPlan.class);
+        CodeReviewReport review = safeFromJson(task.getReviewJson(), CodeReviewReport.class);
+
+        TaskPatchSnapshot latestSnapshot = snapshotMapper.selectOne(new LambdaQueryWrapper<TaskPatchSnapshot>()
+                .eq(TaskPatchSnapshot::getTaskId, task.getId())
+                .orderByDesc(TaskPatchSnapshot::getRoundNo)
+                .orderByDesc(TaskPatchSnapshot::getId)
+                .last("LIMIT 1"));
+
+        Path workspaceDir = gitRepoStorage.resolveTaskWorkspaceDir(task.getWorkspaceRelPath());
+        List<String> changedFiles = Files.isDirectory(workspaceDir)
+                ? gitRepoStorage.listTaskNetChangedFiles(workspaceDir, task.getBaseBranch())
+                : (latestSnapshot != null ? parseStringList(latestSnapshot.getChangedFilesJson()) : List.of());
+
+        String actualModel = ModelRouter.PRESET_FLASH.equalsIgnoreCase(task.getModelPreset())
+                ? helixProperties.getLlm().getModelFlash()
+                : helixProperties.getLlm().getModelPro();
+
+        StringBuilder md = new StringBuilder();
+        md.append("## 变更概述\n");
+        if (task.getIssueNumber() != null) {
+            md.append("Fixes #").append(task.getIssueNumber()).append("\n\n");
+        }
+        if (task.getParentTaskId() != null) {
+            md.append("> 本 PR 由多分支合并冲突智能消解任务生成（关联源任务 `#")
+                    .append(task.getParentTaskId()).append("`）。\n\n");
+        }
+        md.append(fixPlan != null && fixPlan.summary() != null && !fixPlan.summary().isBlank()
+                ? fixPlan.summary() : task.getTitle()).append("\n\n");
+
+        // 根因诊断与源码行号证据
+        md.append("## 根因分析与代码证据\n");
+        if (diagnosis != null && diagnosis.rootCauses() != null && !diagnosis.rootCauses().isEmpty()) {
+            for (String cause : diagnosis.rootCauses()) {
+                md.append("- ").append(cause).append("\n");
+            }
+            if (diagnosis.evidences() != null && !diagnosis.evidences().isEmpty()) {
+                md.append("\n**源码定位证据：**\n");
+                for (DiagnosisReport.CodeEvidence ev : diagnosis.evidences()) {
+                    md.append("- `").append(ev.filePath()).append(":")
+                            .append(ev.startLine()).append("-").append(ev.endLine())
+                            .append("` — ").append(ev.reason()).append("\n");
+                }
+            }
+        } else {
+            md.append("- 详见 Helix 诊断轨迹记录。\n");
+        }
+
+        // 变更文件清单
+        md.append("\n## 变更文件清单\n");
+        if (!changedFiles.isEmpty()) {
+            for (String file : changedFiles) {
+                md.append("- `").append(file).append("`\n");
+            }
+        } else {
+            md.append("- （无已检测到变更文件）\n");
+        }
+
+        // Docker 沙箱单测统计
+        md.append("\n## Docker 无网沙箱验证结果\n");
+        if (latestSnapshot != null) {
+            md.append("- 编译校验：").append(Boolean.TRUE.equals(latestSnapshot.getCompilePassed()) ? "✅ 通过" : "❌ 失败").append("\n")
+                    .append("- 单测统计：共运行 **").append(latestSnapshot.getTestsRun() != null ? latestSnapshot.getTestsRun() : 0)
+                    .append("** 项，通过 **").append(latestSnapshot.getTestsPassed() != null ? latestSnapshot.getTestsPassed() : 0)
+                    .append("** 项，失败 **").append(latestSnapshot.getTestsFailed() != null ? latestSnapshot.getTestsFailed() : 0)
+                    .append("** 项（总迭代轮次：").append(task.getCurrentRound() != null ? task.getCurrentRound() : 1).append("）\n");
+        } else {
+            md.append("- 尚未产生沙箱测试快照。\n");
+        }
+
+        // 独立代码审查摘要
+        md.append("\n## 独立代码审查摘要\n");
+        if (review != null) {
+            md.append("- 审查评级：`").append(review.overallRating()).append("`（建议合并：")
+                    .append(review.recommendMerge() ? "是" : "否").append("）\n")
+                    .append("- 审查结论：").append(review.summary()).append("\n");
+            if (review.testCoverageAssessment() != null && !review.testCoverageAssessment().isBlank()) {
+                md.append("- 测试覆盖评估：").append(review.testCoverageAssessment()).append("\n");
+            }
+            if (review.cochangeOmissionWarnings() != null && !review.cochangeOmissionWarnings().isEmpty()) {
+                md.append("- Git 共变提示：").append(String.join("；", review.cochangeOmissionWarnings())).append("\n");
+            }
+        } else {
+            md.append("- 暂无独立代码审查结论。\n");
+        }
+
+        // AI 溯源审计尾注
+        md.append("\n---\n")
+                .append("### AI 协作溯源（Helix Platform）\n")
+                .append("- 仓库：`").append(repo != null ? repo.getName() : task.getRepoId()).append("` | 分支：`")
+                .append(task.getTaskBranch()).append("` -> `").append(task.getBaseBranch()).append("`\n")
+                .append("- 推理模型：`").append(actualModel).append("`（预设 `").append(task.getModelPreset()).append("`）\n")
+                .append("- 累计调用：").append(task.getLlmCallCount() != null ? task.getLlmCallCount() : 0)
+                .append(" 次 | Token 消耗：").append(task.getTotalTokens() != null ? task.getTotalTokens() : 0L).append("\n")
+                .append("- 执行轨迹溯源：`Helix Task #").append(task.getId())
+                .append("`（Trace API: `/api/tasks/").append(task.getId()).append("/traces`）\n");
+
+        return new PrMarkdownResult(
+                task.getId(),
+                suggestedTitle,
+                suggestedCommit,
+                task.getTaskBranch(),
+                task.getBaseBranch(),
+                md.toString());
+    }
+
+    /**
+     * 截取 Git SHA-1 哈希前 8 位短哈希用于人类可读展示。
+     *
+     * @param sha 完整 SHA-1 字符串
+     * @return 8 位短哈希（为空时返回空串）
+     */
+    private String abbreviateSha(String sha) {
+        if (sha == null || sha.isBlank()) {
+            return "";
+        }
+        return sha.length() > 8 ? sha.substring(0, 8) : sha;
     }
 }

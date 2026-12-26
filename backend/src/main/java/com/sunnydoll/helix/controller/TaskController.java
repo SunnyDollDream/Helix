@@ -2,8 +2,10 @@ package com.sunnydoll.helix.controller;
 
 import com.sunnydoll.helix.pojo.model.TokenModel;
 import com.sunnydoll.helix.pojo.model.request.task.ConfirmTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.CreatePrRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskCommentRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.ResolveConflictRequest;
 import com.sunnydoll.helix.pojo.model.request.task.RunIssueTaskRequest;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.task.*;
@@ -11,6 +13,7 @@ import com.sunnydoll.helix.service.TaskService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -98,5 +101,36 @@ public class TaskController {
     public SseEmitter subscribeEvents(@PathVariable Long id,
                                       @RequestParam(defaultValue = "0") long afterEventId) {
         return taskService.subscribeEvents(id, afterEventId);
+    }
+
+    @PostMapping("/api/tasks/{id}/check-merge")
+    public CommonResult<MergeCheckResult> checkMerge(@AuthenticationPrincipal TokenModel principal,
+                                                     @PathVariable Long id) {
+        return taskService.checkMerge(principal.getId(), id);
+    }
+
+    @PostMapping("/api/tasks/{id}/resolve-conflict")
+    public CommonResult<TaskDetailResult> resolveConflict(@AuthenticationPrincipal TokenModel principal,
+                                                          @PathVariable Long id,
+                                                          @RequestBody(required = false) ResolveConflictRequest request) {
+        return taskService.resolveConflict(principal.getId(), id, request);
+    }
+
+    @PostMapping("/api/tasks/{id}/create-pr")
+    public CommonResult<CreatePrResult> createPullRequest(@AuthenticationPrincipal TokenModel principal,
+                                                          @PathVariable Long id,
+                                                          @RequestBody(required = false) CreatePrRequest request) {
+        return taskService.createPullRequest(principal.getId(), id, request);
+    }
+
+    @PostMapping("/api/tasks/{id}/export-patch")
+    public ResponseEntity<byte[]> exportPatch(@AuthenticationPrincipal TokenModel principal,
+                                              @PathVariable Long id) {
+        return taskService.exportPatch(principal.getId(), id);
+    }
+
+    @GetMapping("/api/tasks/{id}/pr-markdown")
+    public CommonResult<PrMarkdownResult> getPrMarkdown(@PathVariable Long id) {
+        return taskService.getPrMarkdown(id);
     }
 }

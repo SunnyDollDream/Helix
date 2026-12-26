@@ -1,0 +1,464 @@
+[
+  {
+    "caseId": "BENCH-001",
+    "category": "BOUNDARY_ARITHMETIC",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "优惠券面额大于订单总额时实付金额变为负数",
+    "description": "在创建订单流程中，当用户使用的优惠券面额超过商品总金额 totalAmount 时，OrderServiceImpl.createOrder 直接执行 totalAmount.subtract(discount) 导致 payAmount 落库为负数。需要将实付金额下限截断为 BigDecimal.ZERO，并补充对应单元测试验证边界场景。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-002",
+    "category": "STATE_VALIDATION",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "核销优惠券时未校验已使用状态与过期时间",
+    "description": "CouponServiceImpl.redeemCoupon 在取出优惠券后未检查状态是否为 UNUSED，也未检查 expireAt 是否早于当前时间，导致已核销或过期优惠券可被重复抵扣。需在状态异常或过期时抛出 BusinessException(400, ...)，并补充相应单元测试。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-003",
+    "category": "COCHANGE_CONSISTENCY",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "下单与优惠券核销跨文件协同缺陷：超额负实付及过期券放行",
+    "description": "Issue #1 完整修复：1) OrderServiceImpl.createOrder 在优惠券面额大于商品总价时应将实付金额截断为 BigDecimal.ZERO；2) CouponServiceImpl.redeemCoupon 必须拦截非 UNUSED 状态与已过期优惠券并抛出 BusinessException(400)；3) 同步完善 OrderServiceTest 边界用例。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder", "CouponServiceImpl", "redeemCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-004",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 2,
+    "title": "用户注册接口手机号为空串或纯空格时未拦截",
+    "description": "UserServiceImpl.register 仅校验了 phone == null，传入空字符串 \"\" 或纯空格 \"   \" 时会被放行写入 phoneIndex。需改为拦截 null、空白字符串及非法手机号格式并抛出 BusinessException(400, ...)，同步完善 UserServiceTest。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-005",
+    "category": "NULL_SAFETY",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 3,
+    "title": "查询不存在的订单 ID 时触发 NullPointerException",
+    "description": "通过 OrderController.getOrder 调用 OrderServiceImpl.getOrderDetail 查询不存在订单时，orderRepository.findById 返回 null 后直接访问 order.getId() 导致 NPE。需在订单不存在时抛出 BusinessException(404, \"订单不存在: \" + orderId) 并补充单测。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/controller/OrderController.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "getOrderDetail", "OrderController"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-006",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "创建订单未校验 userId 为 null 或非正数导致脏订单",
+    "description": "OrderServiceImpl.createOrder 未对入参 userId 进行空值与正整数校验，传入 userId=null 或 userId<=0 时仍会生成匿名订单并消耗优惠券。应在核销优惠券前校验 userId 并抛出 BusinessException(400)。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-007",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "优惠券码含首尾空白字符时导致核销查找失败",
+    "description": "用户在下单界面复制粘贴优惠券码时常带首尾空格（如 \" SAVE20 \"），当前 CouponServiceImpl.redeemCoupon 与 OrderServiceImpl.createOrder 未做 trim 处理，导致合法优惠券报不存在错误。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java",
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon", "OrderServiceImpl"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-008",
+    "category": "NULL_SAFETY",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "保存优惠券 saveCoupon 缺少对象与券码非空校验",
+    "description": "CouponServiceImpl.saveCoupon 直接执行 couponStore.put(coupon.getCode(), coupon)，当 coupon 为 null 或 coupon.getCode() 为空串时会抛出 NPE（ConcurrentHashMap 不允许 null key）。需前置抛出 BusinessException(400)。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "saveCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-009",
+    "category": "BOUNDARY_ARITHMETIC",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "优惠券面额为负数或零时允许入库导致加价异常",
+    "description": "CouponServiceImpl.saveCoupon 未校验优惠券 discountAmount 必须大于 0，若误录入负数面额优惠券，在下单抵扣时反而会增加用户实付金额。需校验 discountAmount != null 且 > 0，否则抛 BusinessException(400)。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "saveCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-010",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 2,
+    "title": "注册手机号包含首尾空格绕过重复手机号唯一性检查",
+    "description": "UserServiceImpl.register 对 username 做了 trim()，但未对 phone 做 trim()，导致 \"13800138000\" 与 \" 13800138000 \" 被视为两个不同键重复注册。应先对 phone 去空白再校验唯一性与入库。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-011",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 2,
+    "title": "用户注册缺少中国大陆 11 位手机号格式正则校验",
+    "description": "当前 UserServiceImpl.register 允许传入任意非空字符串（如 \"abc\" 或 \"123\"）作为手机号。需增加格式校验（如 1 开头 11 位数字），不合法时抛出 BusinessException(400, \"手机号格式不正确\")。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-012",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "用户注册未限制用户名最大长度导致异常数据写入",
+    "description": "UserServiceImpl.register 仅判断用户名非空，未校验去除首尾空格后的长度上限（例如超过 32 个字符应拒绝）。需补充长度校验并抛出 BusinessException(400)。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-013",
+    "category": "NULL_SAFETY",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 3,
+    "title": "查询订单详情传入 null 或非正数 orderId 时缺少参数校验",
+    "description": "调用 OrderController.getOrder(null) 或 OrderServiceImpl.getOrderDetail(0L) 时，直接穿透到 OrderRepository.findById 触发底层 ConcurrentHashMap.get(null) 的 NullPointerException。需前置校验 orderId != null && orderId > 0。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/repository/OrderRepository.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "getOrderDetail", "OrderRepository"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-014",
+    "category": "COCHANGE_CONSISTENCY",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "下单失败时已核销优惠券状态未回滚导致用户丢券",
+    "description": "OrderServiceImpl.createOrder 先调用 couponService.redeemCoupon 将券标记为 USED，若后续订单校验或持久化抛出异常，优惠券状态已被永久消耗无法再使用。需保障参数校验前置并在异常路径恢复券状态。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder", "CouponServiceImpl"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-015",
+    "category": "BOUNDARY_ARITHMETIC",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "订单实付金额未统一保留两位小数导致金额格式不一致",
+    "description": "OrderServiceImpl.createOrder 计算出的 payAmount 未显式执行 setScale(2, RoundingMode.HALF_UP)，当商品总额或优惠券面额带多位小数时，存储与展示金额精度不统一。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-016",
+    "category": "CONCURRENCY_SAFETY",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "多线程并发核销同一张优惠券存在竞态双花风险",
+    "description": "CouponServiceImpl.redeemCoupon 先读取 coupon.getStatus() 再调用 coupon.setStatus(\"USED\")，在高并发场景下两个线程可能同时通过 UNUSED 校验并重复核销同一张券。需对单券核销状态转换加锁或原子同步保护。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-017",
+    "category": "CONCURRENCY_SAFETY",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "多线程并发使用同一手机号注册存在 check-then-act 竞态覆盖",
+    "description": "UserServiceImpl.register 先调用 phoneIndex.containsKey(phone) 再执行 phoneIndex.put(phone, user)，并发请求同一手机号时可能产生重复注册并相互覆盖。应改用 putIfAbsent 实现原子查重与写入。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-018",
+    "category": "NULL_SAFETY",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "OrderController 入口缺少基础空参数守卫与异常透传检查",
+    "description": "OrderController.createOrder 与 OrderController.getOrder 直接透传参数，当调用方传入非法空订单号时缺乏入口保护说明与边界测试验证。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/controller/OrderController.java",
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderController", "createOrder", "getOrder"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-019",
+    "category": "NULL_SAFETY",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "OrderRepository.findById 传入 null 抛出 NPE 而非返回 null",
+    "description": "OrderRepository 底层使用 ConcurrentHashMap 存储订单，当调用 findById(null) 时会直接抛出 NullPointerException 而不是优雅返回 null。应在 findById 与 save 中增加 null 安全防御。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/repository/OrderRepository.java"
+    ],
+    "groundTruthSymbols": ["OrderRepository", "findById", "save"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-020",
+    "category": "STATE_VALIDATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "优惠券过期时间判定缺少空值安全及边界时刻校验",
+    "description": "在校验 Coupon.getExpireAt() 是否过期时，需兼顾 expireAt == null（永不过期）与 expireAt.isBefore(LocalDateTime.now()) 或等于当前时刻的边界处理，防止空指针与临界误判。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java",
+      "src/main/java/com/demo/mall/model/Coupon.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon", "Coupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-021",
+    "category": "BOUNDARY_ARITHMETIC",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "订单总金额未拦截极大异常值导致风控缺口",
+    "description": "OrderServiceImpl.createOrder 仅校验 totalAmount > 0，未对明显异常的超额订单（如超过 1,000,000.00）做风控上限拦截。需补充上限校验并抛出 BusinessException(400)。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-022",
+    "category": "COLLOQUIAL_SEMANTIC",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "口语化故障：满减代金券面值比商品还贵时结算倒贴成负账单",
+    "description": "线上反馈顾客用一张大额满减代金券买便宜商品，下单结算出来的实付账单居然是负数，系统还正常出单入账了。请定位下单算价与抵扣逻辑并修复为最低 0 元支付，补充自动化回归单测。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder", "CouponServiceImpl"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-023",
+    "category": "COLLOQUIAL_SEMANTIC",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 2,
+    "title": "口语化故障：新客开户填表时联系号码敲几个空格居然也能注册过关",
+    "description": "客服反馈有新客户注册账号时，联系电话那一栏什么都没填或者只敲了几个空白字符，提交后后台不仅没拦住还直接建号成功了，后面发短信全报错。请定位并修复校验缺口。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-024",
+    "category": "COLLOQUIAL_SEMANTIC",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 3,
+    "title": "口语化故障：查一个根本不存在的假单号直接把接口打崩报空指针",
+    "description": "前端按单号查订单明细时，如果输入了一个库里找不到的假编号，服务端直接抛 NullPointerException 返回 500，而不是友好的 404 业务提示。请排查查询链路并补全异常处理与单测。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/controller/OrderController.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "getOrderDetail", "OrderController"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-025",
+    "category": "COLLOQUIAL_SEMANTIC",
+    "difficulty": "HARD",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "口语化故障：已经过有效期作废或者早就用过的红包码还能继续薅羊毛抵钱",
+    "description": "运营巡检发现一批早已超过截止日期、甚至之前已经消费核销过的红包折扣码，顾客拿去下单还能一次次重复扣减货款。请定位核销入口修复状态和有效期检查，统一抛业务 400 异常。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-026",
+    "category": "UNIT_TEST_GEN",
+    "difficulty": "EASY",
+    "taskType": "TEST_GEN",
+    "issueNumber": null,
+    "title": "为 CouponServiceImpl 补充完整边界与异常分支单元测试",
+    "description": "针对 CouponServiceImpl.redeemCoupon 与 saveCoupon 补充 JUnit 5 单元测试，覆盖不存在券码、正常核销返回面额并置 USED、以及多张不同券码独立核销场景。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java",
+      "src/test/java/com/demo/mall/service/OrderServiceTest.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "OrderServiceTest"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-027",
+    "category": "UNIT_TEST_GEN",
+    "difficulty": "EASY",
+    "taskType": "TEST_GEN",
+    "issueNumber": 3,
+    "title": "为 OrderServiceImpl.getOrderDetail 补充存在与缺失单号测试用例",
+    "description": "在 OrderServiceTest 中补充正常下单后查询详情返回格式断言，以及非法金额下单抛出 BusinessException(400) 的完整单元测试用例。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/test/java/com/demo/mall/service/OrderServiceTest.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "getOrderDetail", "OrderServiceTest"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-028",
+    "category": "UNIT_TEST_GEN",
+    "difficulty": "EASY",
+    "taskType": "TEST_GEN",
+    "issueNumber": 2,
+    "title": "为 UserServiceImpl.register 补充空白用户名、重复手机号与自增 ID 单元测试",
+    "description": "扩展 UserServiceTest，系统验证正常注册 trim 用户名、重复手机号拦截 BusinessException(400)、null/空白用户名拦截以及连续注册用户 ID 递增。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/UserServiceImpl.java",
+      "src/test/java/com/demo/mall/service/UserServiceTest.java"
+    ],
+    "groundTruthSymbols": ["UserServiceImpl", "register", "UserServiceTest"],
+    "verificationTests": ["UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-029",
+    "category": "STATE_VALIDATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "订单详情返回文本缺少优惠券使用状态展示",
+    "description": "当订单使用了优惠券时，OrderServiceImpl.getOrderDetail 仅输出 Order#<id> pay=<payAmount>，未体现原价与券码信息，不利于售后核对。需在不破坏现有前缀格式的前提下补充优惠券信息展示。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "getOrderDetail"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-030",
+    "category": "NULL_SAFETY",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "BusinessException 构造器未对空错误消息做安全兜底",
+    "description": "BusinessException 在部分调用方传入 null message 时会导致日志与序列化返回 null 错误提示。需补充默认文案兜底并保持错误码不变。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/exception/BusinessException.java"
+    ],
+    "groundTruthSymbols": ["BusinessException"],
+    "verificationTests": ["OrderServiceTest", "UserServiceTest"]
+  },
+  {
+    "caseId": "BENCH-031",
+    "category": "STATE_VALIDATION",
+    "difficulty": "MEDIUM",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": 1,
+    "title": "优惠券状态校验需防 null 状态并大小写不敏感匹配 UNUSED",
+    "description": "若导入或构造的 Coupon 对象 status 为 null 或小写 \"unused\"，直接调用 coupon.getStatus().equals(\"UNUSED\") 会触发 NPE 或误拒。应使用 \"UNUSED\".equalsIgnoreCase(coupon.getStatus()) 执行安全判定。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/CouponServiceImpl.java",
+      "src/main/java/com/demo/mall/model/Coupon.java"
+    ],
+    "groundTruthSymbols": ["CouponServiceImpl", "redeemCoupon", "Coupon"],
+    "verificationTests": ["OrderServiceTest"]
+  },
+  {
+    "caseId": "BENCH-032",
+    "category": "INPUT_SANITIZATION",
+    "difficulty": "EASY",
+    "taskType": "AUTO_REPAIR",
+    "issueNumber": null,
+    "title": "下单传入纯空格优惠券码时应归整为 null 避免落库空白券码",
+    "description": "OrderServiceImpl.createOrder 虽然跳过纯空白 couponCode 的核销，但构造 Order 时仍把原始 \"   \" 字符串写入 order.couponCode，导致下游导出订单报表出现空白券码脏字段。应将空白券码规范化为 null。",
+    "groundTruthFiles": [
+      "src/main/java/com/demo/mall/service/impl/OrderServiceImpl.java",
+      "src/main/java/com/demo/mall/model/Order.java"
+    ],
+    "groundTruthSymbols": ["OrderServiceImpl", "createOrder", "Order"],
+    "verificationTests": ["OrderServiceTest"]
+  }
+]

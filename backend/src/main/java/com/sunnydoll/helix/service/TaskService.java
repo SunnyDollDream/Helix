@@ -1,11 +1,14 @@
 package com.sunnydoll.helix.service;
 
 import com.sunnydoll.helix.pojo.model.request.task.ConfirmTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.CreatePrRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskCommentRequest;
 import com.sunnydoll.helix.pojo.model.request.task.CreateTaskRequest;
+import com.sunnydoll.helix.pojo.model.request.task.ResolveConflictRequest;
 import com.sunnydoll.helix.pojo.model.request.task.RunIssueTaskRequest;
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.task.*;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
@@ -133,4 +136,50 @@ public interface TaskService {
      * @return SSE 发射器
      */
     SseEmitter subscribeEvents(Long taskId, long afterEventId);
+
+    /**
+     * 推送前基线合并预检与自动重验（Merge-and-Reverify，仅限任务发起人或 ADMIN）。
+     *
+     * @param operatorId 操作人用户 ID
+     * @param taskId     任务主键 ID
+     * @return 基线预检与回归重验结果（冲突时抛出 {@code C0410} 异常并附带冲突文件清单）
+     */
+    CommonResult<MergeCheckResult> checkMerge(Long operatorId, Long taskId);
+
+    /**
+     * 基于合并冲突创建 {@code CONFLICT_RESOLVE} 关联子任务，保留原任务补丁并走完整多 Agent 智能冲突消解闭环（仅限任务发起人或 ADMIN）。
+     *
+     * @param operatorId 操作人用户 ID
+     * @param taskId     源任务主键 ID
+     * @param request    可选冲突消解请求参数
+     * @return 新建冲突消解子任务详情视图响应
+     */
+    CommonResult<TaskDetailResult> resolveConflict(Long operatorId, Long taskId, ResolveConflictRequest request);
+
+    /**
+     * 推送隔离任务分支至远端并自动创建正式或 Draft Pull Request（仅限任务发起人或 ADMIN）。
+     *
+     * @param operatorId 操作人用户 ID
+     * @param taskId     任务主键 ID
+     * @param request    可选建 PR 请求参数
+     * @return 已创建的 Pull Request 元数据响应
+     */
+    CommonResult<CreatePrResult> createPullRequest(Long operatorId, Long taskId, CreatePrRequest request);
+
+    /**
+     * 导出任务标准 Unified {@code .patch} 补丁文件流（离线或无写权限兜底交付，仅限任务发起人或 ADMIN）。
+     *
+     * @param operatorId 操作人用户 ID
+     * @param taskId     任务主键 ID
+     * @return {@code application/octet-stream} 补丁文件下载响应实体
+     */
+    ResponseEntity<byte[]> exportPatch(Long operatorId, Long taskId);
+
+    /**
+     * 生成标准排版的 Pull Request Markdown 交付说明与建议 Conventional Commit 文案（供一键复制兜底交付）。
+     *
+     * @param taskId 任务主键 ID
+     * @return 标准 PR Markdown 文案响应
+     */
+    CommonResult<PrMarkdownResult> getPrMarkdown(Long taskId);
 }
