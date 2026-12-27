@@ -10,7 +10,7 @@ spring:
         host: ${SPRING_AI_VECTORSTORE_QDRANT_HOST:localhost}
         port: ${SPRING_AI_VECTORSTORE_QDRANT_PORT:6334}
         collection-name: code_chunks
-        initialize-schema: true
+        initialize-schema: false
 
 helix:
   workspace:
