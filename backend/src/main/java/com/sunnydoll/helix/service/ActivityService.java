@@ -2,6 +2,7 @@ package com.sunnydoll.helix.service;
 
 import com.sunnydoll.helix.pojo.model.result.CommonResult;
 import com.sunnydoll.helix.pojo.model.result.activity.ActivityItemResult;
+import com.sunnydoll.helix.pojo.model.result.activity.MemberUsageStatResult;
 
 import java.util.List;
 
@@ -39,4 +40,11 @@ public interface ActivityService {
      * @return 团队操作动态列表
      */
     CommonResult<List<ActivityItemResult>> listRecent(Long userId, Long repoId, String actionType, int limit);
+
+    /**
+     * 汇总全部团队成员的今日有效窗口 Token 用量与历史累计 Token/任务统计（面向全员开放查看）。
+     *
+     * @return 按累计 Token 降序排列的成员用量统计列表
+     */
+    CommonResult<List<MemberUsageStatResult>> listMemberUsageStats();
 }

@@ -1,0 +1,253 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --hx-brand: #165dff;
+  --hx-brand-hover: #4080ff;
+  --hx-brand-active: #0e42d2;
+  --hx-brand-soft: #e8f3ff;
+  --hx-navy: #325ab4;
+  --hx-cyan: #00b2bf;
+
+  --hx-bg-canvas: #f7f8fa;
+  --hx-bg-surface: #ffffff;
+  --hx-bg-subtle: #f2f3f5;
+  --hx-bg-hover: #e5e6eb;
+  --hx-border: #e5e6eb;
+  --hx-border-strong: #c9cdd4;
+
+  --hx-text-1: #1d2129;
+  --hx-text-2: #4e5969;
+  --hx-text-3: #86909c;
+
+  --hx-success: #00b42a;
+  --hx-success-soft: #e8ffea;
+  --hx-warning: #ff7d00;
+  --hx-warning-soft: #fff7e8;
+  --hx-danger: #f53f3f;
+  --hx-danger-soft: #ffece8;
+
+  --hx-terminal-bg: #181a1f;
+  --hx-terminal-text: #d8dee9;
+
+  --el-color-primary: #165dff;
+  --el-color-primary-light-3: #4080ff;
+  --el-color-primary-light-5: #6aa1ff;
+  --el-color-primary-light-7: #94bfff;
+  --el-color-primary-light-8: #bedaff;
+  --el-color-primary-light-9: #e8f3ff;
+  --el-color-primary-dark-2: #0e42d2;
+  --el-color-success: #00b42a;
+  --el-color-warning: #ff7d00;
+  --el-color-danger: #f53f3f;
+  --el-bg-color: #ffffff;
+  --el-bg-color-page: #f7f8fa;
+  --el-bg-color-overlay: #ffffff;
+  --el-fill-color-blank: #ffffff;
+  --el-fill-color-light: #f2f3f5;
+  --el-border-color: #e5e6eb;
+  --el-border-color-light: #e5e6eb;
+  --el-border-color-lighter: #f2f3f5;
+  --el-text-color-primary: #1d2129;
+  --el-text-color-regular: #4e5969;
+  --el-text-color-secondary: #86909c;
+  --el-border-radius-base: 6px;
+}
+
+html.dark {
+  --hx-brand: #3c7eff;
+  --hx-brand-hover: #6aa1ff;
+  --hx-brand-active: #165dff;
+  --hx-brand-soft: rgba(60, 126, 255, 0.16);
+  --hx-navy: #5582e6;
+  --hx-cyan: #27d4d8;
+
+  --hx-bg-canvas: #17171a;
+  --hx-bg-surface: #232324;
+  --hx-bg-subtle: #2a2a2b;
+  --hx-bg-hover: #343436;
+  --hx-border: #333335;
+  --hx-border-strong: #48484b;
+
+  --hx-text-1: rgba(255, 255, 255, 0.9);
+  --hx-text-2: rgba(255, 255, 255, 0.68);
+  --hx-text-3: rgba(255, 255, 255, 0.45);
+
+  --hx-success: #27c346;
+  --hx-success-soft: rgba(39, 195, 70, 0.16);
+  --hx-warning: #ff9a2e;
+  --hx-warning-soft: rgba(255, 154, 46, 0.16);
+  --hx-danger: #f76560;
+  --hx-danger-soft: rgba(247, 101, 96, 0.16);
+
+  --hx-terminal-bg: #111214;
+  --hx-terminal-text: #d8dee9;
+
+  --el-color-primary: #3c7eff;
+  --el-color-primary-light-3: #6aa1ff;
+  --el-color-primary-light-5: #4080ff;
+  --el-color-primary-light-7: rgba(60, 126, 255, 0.35);
+  --el-color-primary-light-8: rgba(60, 126, 255, 0.24);
+  --el-color-primary-light-9: rgba(60, 126, 255, 0.16);
+  --el-color-primary-dark-2: #165dff;
+  --el-color-success: #27c346;
+  --el-color-warning: #ff9a2e;
+  --el-color-danger: #f76560;
+  --el-bg-color: #232324;
+  --el-bg-color-page: #17171a;
+  --el-bg-color-overlay: #232324;
+  --el-fill-color-blank: #232324;
+  --el-fill-color-light: #2a2a2b;
+  --el-fill-color-lighter: #2a2a2b;
+  --el-border-color: #333335;
+  --el-border-color-light: #333335;
+  --el-border-color-lighter: #2e2e30;
+  --el-text-color-primary: rgba(255, 255, 255, 0.9);
+  --el-text-color-regular: rgba(255, 255, 255, 0.72);
+  --el-text-color-secondary: rgba(255, 255, 255, 0.48);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--hx-bg-canvas);
+  color: var(--hx-text-1);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'HarmonyOS Sans SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom ByteDance/Arco hairline scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--hx-border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--hx-text-3);
+}
+
+/* Element Plus dark & surface alignment */
+.el-drawer,
+.el-dialog {
+  background-color: var(--hx-bg-surface) !important;
+  border: 1px solid var(--hx-border);
+}
+
+.el-drawer__header,
+.el-dialog__header {
+  border-bottom: 1px solid var(--hx-border);
+  margin-bottom: 0 !important;
+  padding: 16px 20px !important;
+}
+
+.el-drawer__title,
+.el-dialog__title {
+  color: var(--hx-text-1) !important;
+  font-weight: 600 !important;
+  font-size: 15px !important;
+}
+
+.el-drawer__body {
+  padding: 16px 20px !important;
+  color: var(--hx-text-1);
+}
+
+.el-dialog__body {
+  padding: 18px 20px !important;
+  color: var(--hx-text-1);
+}
+
+.el-dialog__footer {
+  border-top: 1px solid var(--hx-border);
+  padding: 12px 20px !important;
+}
+
+.el-table {
+  --el-table-bg-color: var(--hx-bg-surface);
+  --el-table-tr-bg-color: var(--hx-bg-surface);
+  --el-table-header-bg-color: var(--hx-bg-subtle);
+  --el-table-row-hover-bg-color: var(--hx-bg-subtle);
+  --el-table-border-color: var(--hx-border);
+  --el-table-text-color: var(--hx-text-1);
+  --el-table-header-text-color: var(--hx-text-2);
+}
+
+/* Monaco suspect line highlight decorations */
+.hx-suspect-line {
+  background-color: rgba(245, 63, 63, 0.14);
+}
+
+.hx-suspect-gutter {
+  border-left: 3px solid var(--hx-danger);
+}
+
+/* Markdown preview typography */
+.hx-markdown h1,
+.hx-markdown h2,
+.hx-markdown h3 {
+  color: var(--hx-text-1);
+  font-weight: 600;
+  margin-top: 14px;
+  margin-bottom: 8px;
+}
+
+.hx-markdown h2 {
+  font-size: 14px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hx-border);
+}
+
+.hx-markdown p,
+.hx-markdown li {
+  color: var(--hx-text-2);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.hx-markdown ul,
+.hx-markdown ol {
+  padding-left: 18px;
+  margin: 6px 0;
+}
+
+.hx-markdown code {
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 12px;
+  background: var(--hx-bg-subtle);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--hx-brand);
+}
+
+.hx-markdown pre {
+  background: var(--hx-bg-subtle);
+  border: 1px solid var(--hx-border);
+  padding: 10px 12px;
+  border-radius: 6px;
+  overflow-x: auto;
+}
+
+.hx-markdown pre code {
+  background: transparent;
+  padding: 0;
+  color: var(--hx-text-1);
+}

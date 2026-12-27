@@ -1366,7 +1366,7 @@ public class TaskServiceImpl implements TaskService {
         // Docker 沙箱单测统计
         md.append("\n## Docker 无网沙箱验证结果\n");
         if (latestSnapshot != null) {
-            md.append("- 编译校验：").append(Boolean.TRUE.equals(latestSnapshot.getCompilePassed()) ? "✅ 通过" : "❌ 失败").append("\n")
+            md.append("- 编译校验：").append(Boolean.TRUE.equals(latestSnapshot.getCompilePassed()) ? "[PASS] 通过" : "[FAIL] 失败").append("\n")
                     .append("- 单测统计：共运行 **").append(latestSnapshot.getTestsRun() != null ? latestSnapshot.getTestsRun() : 0)
                     .append("** 项，通过 **").append(latestSnapshot.getTestsPassed() != null ? latestSnapshot.getTestsPassed() : 0)
                     .append("** 项，失败 **").append(latestSnapshot.getTestsFailed() != null ? latestSnapshot.getTestsFailed() : 0)
